@@ -47,6 +47,8 @@ interface EditorState {
   agentMode: AgentMode | "manual";
   agentRun: AgentRun | null;
   agentBusy: boolean;
+  /** Project snapshot taken before the last agent run — restore point. */
+  agentSnapshot: Project | null;
   /** Session-level events (proposal shown/accepted/rejected) → corpus. */
   sessionEvents: SessionEvent[];
   templates: Template[];
@@ -97,6 +99,8 @@ interface EditorState {
   pauseAgent(): void;
   resumeAgent(): void;
   cancelAgent(): void;
+  /** Roll the project back to the snapshot taken before the last agent run. */
+  restoreAgentSnapshot(): void;
   proposeSilenceCuts(clipId: ClipId): void;
   deleteTemplate(id: string): void;
   saveProject(): void;
@@ -220,6 +224,7 @@ export const useEditor = create<EditorState>((set, get) => {
     proposals: [],
     agentMode: "manual" as const,
     agentRun: null,
+    agentSnapshot: null,
     agentBusy: false,
     sessionEvents: [],
     llm: loadLLM(),
@@ -623,7 +628,8 @@ export const useEditor = create<EditorState>((set, get) => {
 
     runAgent: async (goal) => {
       if (agentOrch || !goal.trim()) return;
-      set({ agentBusy: true });
+      // snapshot before autonomous editing — user can roll back the whole run
+      set({ agentBusy: true, agentSnapshot: JSON.parse(JSON.stringify(get().project)) as Project });
       const agentCtx: AgentContext = {
         getProject: () => get().project,
         getAnalysis: (assetId) => get().analysis[assetId] ?? null,
@@ -646,6 +652,11 @@ export const useEditor = create<EditorState>((set, get) => {
         },
         newId,
       };
+      if (get().llm.apiKey) {
+        agentCtx.describeFrames = (frames, opts) =>
+          new OpenAIVision({ baseURL: get().llm.baseURL, apiKey: get().llm.apiKey, model: get().llm.model })
+            .describe(frames, opts);
+      }
       const cfg = get().llm;
       const planner = cfg.apiKey
         ? new LLMPlanner(modelClientFor(cfg))
@@ -667,6 +678,18 @@ export const useEditor = create<EditorState>((set, get) => {
     pauseAgent: () => agentOrch?.pause(),
     resumeAgent: () => agentOrch?.resume(),
     cancelAgent: () => agentOrch?.cancel(),
+
+    restoreAgentSnapshot: () => {
+      const snap = get().agentSnapshot;
+      if (!snap || agentOrch) return; // never clobber a running agent
+      // rehydrate media: snapshot sourceUrls may be revoked blob URLs —
+      // hydrateMedia re-resolves them from IndexedDB into a fresh clone
+      const revived = JSON.parse(JSON.stringify(snap)) as Project;
+      void hydrateMedia(revived, set).then((missing) => {
+        swapProject(revived, missing);
+        set({ agentSnapshot: null });
+      });
+    },
 
     /** Rule-based proposal: cut silent ranges + ripple, presented for review. */
     proposeSilenceCuts: (clipId) => {

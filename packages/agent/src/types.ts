@@ -41,7 +41,8 @@ export interface ReviewIssue {
   kind:
     | "black_frame" | "gap" | "overrun" | "underrun" | "abrupt_cut"
     | "caption_overflow" | "caption_timing" | "audio_gap" | "silence_kept"
-    | "no_audio" | "music_missing" | "audio_loud" | "pacing" | "format";
+    | "no_audio" | "music_missing" | "audio_loud" | "pacing" | "format"
+    | "semantic";
   severity: "warn" | "error";
   message: string;
   at?: TimeTicks;
@@ -51,7 +52,7 @@ export interface ReviewResult {
   ok: boolean;
   issues: ReviewIssue[];
   /** what was actually inspected — honesty requirement. */
-  inspected: { timeline: boolean; renderedFrames: number; audioEvents: boolean };
+  inspected: { timeline: boolean; renderedFrames: number; audioEvents: boolean; visionFrames: number };
 }
 
 export interface AgentRun {
@@ -155,5 +156,7 @@ export interface AgentContext {
   applyOps(ops: Op[], label: string, mode: AgentMode): { applied: number; proposalId?: string };
   /** render one frame for review — null when headless. */
   renderFrame?(t: TimeTicks): Promise<{ luma: number; dataUrl?: string } | null>;
+  /** describe rendered frames via a vision provider — semantic review signal; absent when no provider configured. */
+  describeFrames?(frames: { at: TimeTicks; luma: number; dataUrl: string }[], opts?: { prompt?: string }): Promise<{ summary: string; frameDescriptions: string[] }>;
   newId(prefix: string): string;
 }

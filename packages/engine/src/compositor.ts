@@ -128,6 +128,9 @@ export class Compositor {
     this.resizeCanvas();
   }
 
+  /** Backing canvas — exposed read-only for frame capture (e.g. vision review). */
+  get element(): HTMLCanvasElement { return this.canvas; }
+
   /** Begin rendering into the offscreen buffer. */
   beginScene(): void {
     const gl = this.gl;

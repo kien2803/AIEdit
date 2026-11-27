@@ -15,6 +15,7 @@ export async function reviewEdit(
   const p = ctx.getProject();
   const issues: ReviewIssue[] = [];
   let renderedFrames = 0;
+  let visionFrames = 0;
 
   // A/B-roll: clips live on alternating video tracks — coverage is the UNION
   // (crossfade overlaps are intentional, per-track holes are not gaps)
@@ -123,12 +124,14 @@ export async function reviewEdit(
     });
     const end = timelineEnd(p);
     const n = Math.min(opts.frameSamples ?? 8, Math.max(2, Math.floor(ticks.toSeconds(end))));
+    const sampled: { at: TimeTicks; luma: number; dataUrl?: string }[] = [];
     let prevLuma: number | null = null;
     for (let i = 0; i < n; i++) {
       const t = Math.round(((i + 0.5) / n) * end) as TimeTicks;
       const f = await ctx.renderFrame(t).catch(() => null);
       if (!f) continue;
       renderedFrames++;
+      sampled.push({ at: t, luma: f.luma, ...(f.dataUrl ? { dataUrl: f.dataUrl } : {}) });
       if (f.luma < 0.015 && !darkWindows.some(([a, b]) => t >= a && t <= b)) {
         issues.push({ kind: "black_frame", severity: "error", at: t, message: `near-black frame at ${ticks.toSeconds(t).toFixed(1)}s` });
       }
@@ -138,11 +141,32 @@ export async function reviewEdit(
       }
       prevLuma = f.luma;
     }
+
+    // semantic pass: vision provider describes the RENDERED frames — flags
+    // what luma can't see (frozen/black-but-not-dark, unreadable text, wrong content)
+    const withImg = sampled.filter((s): s is typeof s & { dataUrl: string } => !!s.dataUrl);
+    if (ctx.describeFrames && withImg.length) {
+      try {
+        const sent = withImg.slice(0, 4);
+        const v = await ctx.describeFrames(sent, {
+          prompt:
+            "These are rendered frames from a video edit under review. Reply JSON only: " +
+            `{"summary":"<technical quality assessment, one sentence>","frames":["<technical issue — black, frozen, blank, unreadable text, wrong aspect — or 'none'>", ... ${sent.length} items]}` +
+            " Do not describe content, only technical problems.",
+        });
+        visionFrames += sent.length;
+        v.frameDescriptions.forEach((d, i) => {
+          const desc = d.trim();
+          if (!desc || /^(none|ok|no problems?)\b/i.test(desc)) return;
+          issues.push({ kind: "semantic", severity: "warn", at: sent[i]!.at, message: `vision: ${desc.slice(0, 140)}` });
+        });
+      } catch { /* vision unavailable — skip honestly */ }
+    }
   }
 
   const ok = !issues.some((i) => i.severity === "error");
   return {
     ok, issues,
-    inspected: { timeline: true, renderedFrames, audioEvents: true },
+    inspected: { timeline: true, renderedFrames, audioEvents: true, visionFrames },
   };
 }

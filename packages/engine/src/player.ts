@@ -95,7 +95,7 @@ export class PreviewPlayer {
    * Render t, wait for media to settle, then measure the composited frame.
    * Used by the agent review loop — pauses playback and seeks the preview.
    */
-  async sampleFrame(t: TimeTicks): Promise<{ luma: number } | null> {
+  async sampleFrame(t: TimeTicks): Promise<{ luma: number; dataUrl?: string } | null> {
     this.pause();
     this.clock.seek(t);
     this.renderAt(t);
@@ -107,7 +107,9 @@ export class PreviewPlayer {
       if (!this.mediaSettled()) return null;
     }
     this.renderAt(t);
-    return { luma: this.compositor.sampleLuma() };
+    let dataUrl: string | undefined;
+    try { dataUrl = this.compositor.element.toDataURL("image/jpeg", 0.7); } catch { /* headless/tainted */ }
+    return { luma: this.compositor.sampleLuma(), ...(dataUrl ? { dataUrl } : {}) };
   }
 
   /** Every live video element has finished seeking and holds a decoded frame. */

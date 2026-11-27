@@ -264,6 +264,29 @@ describe("reviewEdit", () => {
     expect(r.issues.some((i) => i.kind === "underrun")).toBe(true);
     expect(r.inspected.renderedFrames).toBe(0); // headless — honestly reports zero
   });
+
+  it("vision pass flags provider-reported frame problems and counts inspected frames", async () => {
+    const p = projectWithAssets();
+    const { ctx } = makeCtx(p, { v1: analysis("v1") });
+    const { ops, trackIds } = planToOps(p, {
+      goal: "g", format: { width: 1080, height: 1920, durationTicks: 10 * S }, style: "dynamic",
+      segments: [{ purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 9 * S }],
+      captions: [], audio: {}, transitionTicks: 0, rationale: "r",
+    });
+    ctx.applyOps(ops, "t", "autopilot" as AgentMode);
+    const vctx: AgentContext = {
+      ...ctx,
+      renderFrame: (t) => Promise.resolve({ luma: 0.4, dataUrl: `data:image/jpeg;fake,${t}` }),
+      describeFrames: (frames) => Promise.resolve({
+        summary: "one frozen frame",
+        frameDescriptions: frames.map((_, i) => (i === 1 ? "frame appears frozen" : "none")),
+      }),
+    };
+    const r = await reviewEdit(vctx, { format: { durationTicks: 9 * S }, audio: {} } as EditingPlan, trackIds);
+    expect(r.inspected.renderedFrames).toBeGreaterThan(0);
+    expect(r.inspected.visionFrames).toBeGreaterThan(0);
+    expect(r.issues.some((i) => i.kind === "semantic" && i.message.includes("frozen"))).toBe(true);
+  });
 });
 
 describe("tool registry", () => {
