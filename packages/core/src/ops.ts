@@ -74,6 +74,7 @@ export interface ClipPatch {
   textStyle?: Partial<TextStyle>;
   /** Replace transform with a static value (keyframe editing comes later). */
   transform?: Clip["transform"];
+  transitions?: Clip["transitions"];
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -324,6 +325,7 @@ function applyOne(d: Draft<Project>, op: Op): void {
       const p = op.patch;
       if (p.enabled !== undefined) c.enabled = p.enabled;
       if (p.transform !== undefined) c.transform = p.transform as Draft<Clip["transform"]>;
+      if (p.transitions !== undefined) c.transitions = p.transitions;
       if (isMediaClip(c)) {
         if (p.gain !== undefined) c.gain = p.gain;
         if (p.fadeIn !== undefined) c.fadeIn = p.fadeIn;

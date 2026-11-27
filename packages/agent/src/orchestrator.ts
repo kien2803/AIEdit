@@ -1,0 +1,245 @@
+import { newId, ticks, validateOps, type Op, type TimeTicks } from "@aiedit/core";
+import { planToOps } from "./compile.js";
+import type { EditPlanner } from "./planner.js";
+import { validatePlan } from "./planner.js";
+import { reviewEdit } from "./review.js";
+import { buildToolRegistry, validateArgs } from "./tools.js";
+import type {
+  AgentContext, AgentEvent, AgentMode, AgentRun, AgentRunStatus,
+  ReviewIssue, ToolCallRecord, ToolDef,
+} from "./types.js";
+
+/**
+ * Orchestrator — the AI Director. Drives one bounded state machine:
+ *   analyzing → planning → validating_plan → executing → reviewing
+ *   → revising (≤ maxRevisions) → completed | failed | cancelled | paused
+ *
+ * Only the orchestrator authorizes ops; every op batch goes through
+ * ctx.applyOps (validateOps → dispatcher/proposal). In assist mode the
+ * execution step produces proposals instead of mutating the timeline.
+ */
+
+export interface OrchestratorLimits {
+  maxRevisions: number;      // revise cycles. default 2
+  maxAnalyzeAssets: number;  // assets to analyze per run. default 8
+  toolTimeoutMs: number;     // per-tool cap. default 30_000
+  maxToolCalls: number;      // per run. default 64
+}
+
+const DEF_LIMITS: OrchestratorLimits = { maxRevisions: 2, maxAnalyzeAssets: 8, toolTimeoutMs: 30_000, maxToolCalls: 64 };
+
+export interface OrchestratorDeps {
+  ctx: AgentContext;
+  planner: EditPlanner;
+  tools?: Map<string, ToolDef>;
+  limits?: Partial<OrchestratorLimits>;
+  onEvent?: (run: AgentRun) => void;
+}
+
+export class Orchestrator {
+  readonly tools: Map<string, ToolDef>;
+  private limits: OrchestratorLimits;
+  private paused = false;
+  private cancelled = false;
+  private pauseWaiters: (() => void)[] = [];
+
+  constructor(private deps: OrchestratorDeps) {
+    this.tools = deps.tools ?? buildToolRegistry();
+    this.limits = { ...DEF_LIMITS, ...deps.limits };
+  }
+
+  pause(): void { this.paused = true; }
+  resume(): void {
+    this.paused = false;
+    for (const w of this.pauseWaiters.splice(0)) w();
+  }
+  cancel(): void {
+    this.cancelled = true;
+    this.resume();
+  }
+
+  private async gate(run: AgentRun): Promise<void> {
+    if (this.cancelled) throw new Error("cancelled");
+    if (this.paused) {
+      this.setStatus(run, "paused");
+      await new Promise<void>((res) => this.pauseWaiters.push(res));
+      if (this.cancelled) throw new Error("cancelled");
+    }
+  }
+
+  private emit(run: AgentRun, kind: AgentEvent["kind"], message: string, data?: unknown): void {
+    run.history.push({ at: Date.now(), kind, message, ...(data !== undefined ? { data } : {}) });
+    this.deps.onEvent?.(run);
+  }
+
+  private setStatus(run: AgentRun, status: AgentRunStatus): void {
+    run.status = status;
+    this.emit(run, "status", status);
+  }
+
+  /** Execute a registered tool with timeout + recording. */
+  async callTool(run: AgentRun, name: string, args: Record<string, unknown>): Promise<{ ok: boolean; summary: string; data?: unknown }> {
+    const tool = this.tools.get(name);
+    const at = Date.now();
+    const rec = (ok_: boolean, summary: string): void => {
+      run.toolCalls.push({ tool: name, args, ok: ok_, resultSummary: summary.slice(0, 200), at, durationMs: Date.now() - at });
+      this.emit(run, "tool", `${name}: ${summary.slice(0, 120)}`);
+    };
+    if (!tool) { rec(false, `unknown tool ${name}`); return { ok: false, summary: `unknown tool ${name}` }; }
+    if (run.toolCalls.length >= this.limits.maxToolCalls) { rec(false, "tool-call budget exhausted"); return { ok: false, summary: "budget exhausted" }; }
+    const argErr = validateArgs(tool.args, args);
+    if (argErr) { rec(false, argErr); return { ok: false, summary: `bad args: ${argErr}` }; }
+    try {
+      const r = await Promise.race([
+        tool.run(this.deps.ctx, args, run.mode),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("tool timeout")), this.limits.toolTimeoutMs)),
+      ]);
+      rec(r.ok, r.summary);
+      return r;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      rec(false, msg);
+      return { ok: false, summary: msg };
+    }
+  }
+
+  async start(goal: string, mode: AgentMode): Promise<AgentRun> {
+    const { ctx } = this.deps;
+    const run: AgentRun = {
+      runId: newId("run"), goal, mode, status: "idle", currentStep: "init",
+      iterations: 0, history: [], toolCalls: [], startedAt: Date.now(), appliedBatches: [],
+    };
+    this.paused = false;
+    this.cancelled = false;
+    const finish = (status: AgentRunStatus, err?: string) => {
+      this.setStatus(run, status);
+      run.finishedAt = Date.now();
+      if (err) run.error = err;
+      this.deps.onEvent?.(run);
+      return run;
+    };
+
+    try {
+      await this.gate(run);
+
+      // ---------- ANALYZING ----------
+      this.setStatus(run, "analyzing");
+      const assets = Object.values(ctx.getProject().assets)
+        .filter((a) => a.kind === "video" || a.kind === "audio")
+        .slice(0, this.limits.maxAnalyzeAssets);
+      for (const a of assets) {
+        await this.gate(run);
+        const existing = ctx.getAnalysis(a.id);
+        if (existing && existing.status !== "failed") continue;
+        const r = await this.callTool(run, "analyze_media", { assetId: a.id });
+        if (!r.ok) this.emit(run, "note", `analysis failed for ${a.name}: ${r.summary}`);
+      }
+
+      // ---------- PLANNING ----------
+      await this.gate(run);
+      this.setStatus(run, "planning");
+      const plan = await this.deps.planner.plan(ctx, goal);
+      run.plan = plan;
+      this.emit(run, "plan", plan.rationale, plan);
+
+      // ---------- VALIDATING ----------
+      this.setStatus(run, "validating_plan");
+      const planErr = validatePlan(ctx.getProject(), plan);
+      if (planErr) return finish("failed", `invalid plan: ${planErr}`);
+
+      // ---------- EXECUTE → REVIEW → REVISE loop ----------
+      for (;;) {
+        await this.gate(run);
+        this.setStatus(run, "executing");
+        const compiled = planToOps(ctx.getProject(), plan);
+        for (const w of compiled.warnings) this.emit(run, "note", w);
+        const check = validateOps(ctx.getProject(), compiled.ops);
+        if (!check.ok) {
+          return finish("failed", `compiled ops invalid: ${check.issues[0]?.message}`);
+        }
+        const applied = ctx.applyOps(compiled.ops, `agent:${goal.slice(0, 40)}`, mode);
+        run.appliedBatches.push(`batch:${run.iterations}:${applied.applied}`);
+        this.emit(run, "ops", mode === "assist"
+          ? `proposed ${applied.applied} ops for review`
+          : `applied ${applied.applied} ops (${plan.segments.length} segments, ${plan.captions.length} captions)`);
+        if (mode === "assist") {
+          this.emit(run, "decision", "Assist mode — ops are proposals; approve them in the Proposals bar.");
+          return finish("needs_user_input");
+        }
+
+        // ---------- REVIEWING ----------
+        await this.gate(run);
+        this.setStatus(run, "reviewing");
+        const aiTracks = ctx.getProject().tracks.filter((t) => t.name.startsWith("AI-")).map((t) => t.id);
+        const review = await reviewEdit(ctx, plan, aiTracks);
+        run.review = review;
+        this.emit(run, "review", review.ok
+          ? `review clean (${review.inspected.renderedFrames} frames inspected)`
+          : `${review.issues.filter((i) => i.severity === "error").length} errors, ${review.issues.filter((i) => i.severity === "warn").length} warnings`,
+          review.issues);
+
+        if (review.ok || run.iterations >= this.limits.maxRevisions) {
+          if (!review.ok) this.emit(run, "note", `revision budget used — ${review.issues.length} issue(s) left for the user`);
+          return finish("completed");
+        }
+
+        // ---------- REVISING ----------
+        this.setStatus(run, "revising");
+        run.iterations++;
+        const fix = planRevision(plan, review.issues, ctx);
+        if (!fix.length) {
+          this.emit(run, "note", "no automatic revision for remaining issues — finishing for manual polish");
+          return finish("completed");
+        }
+        const rc = validateOps(ctx.getProject(), fix);
+        if (!rc.ok) {
+          this.emit(run, "note", `revision ops invalid (${rc.issues[0]?.message}) — finishing`);
+          return finish("completed");
+        }
+        const r = ctx.applyOps(fix, `agent:revise ${run.iterations}`, mode);
+        this.emit(run, "ops", `revision ${run.iterations}: ${r.applied} ops applied`);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return finish(msg === "cancelled" ? "cancelled" : "failed", msg === "cancelled" ? undefined : msg);
+    }
+  }
+}
+
+/**
+ * Map review issues → corrective ops (deterministic, conservative):
+ * overrun → trim last clip; underrun → nothing (needs more footage);
+ * silence_kept → trim the clip's offending source range; gaps →
+ * should not happen post-compile, but shift later clips closed.
+ */
+function planRevision(plan: { format: { durationTicks: TimeTicks } }, issues: ReviewIssue[], ctx: AgentContext): Op[] {
+  const p = ctx.getProject();
+  const ops: Op[] = [];
+  const aiTrack = p.tracks.find((t) => t.name.startsWith("AI-") && t.kind === "video");
+  if (!aiTrack) return ops;
+  const clips = [...aiTrack.clips].sort((a, b) => a.start - b.start);
+
+  for (const issue of issues) {
+    if (issue.severity !== "error" && issue.kind !== "overrun" && issue.kind !== "silence_kept") continue;
+    if (issue.kind === "gap" && issue.at !== undefined) {
+      const next = clips.find((c) => c.start > (issue.at ?? 0));
+      if (next) ops.push({ type: "clip.move", clipId: next.id, start: issue.at });
+    } else if (issue.kind === "overrun") {
+      const last = clips[clips.length - 1];
+      if (last) {
+        const over = last.start + last.duration - plan.format.durationTicks;
+        ops.push({ type: "clip.trim", clipId: last.id, edge: "out", delta: -over });
+      }
+    } else if (issue.kind === "silence_kept" && issue.at !== undefined) {
+      const clip = clips.find((c) => c.start === issue.at);
+      if (clip && clip.kind === "video") {
+        const an = ctx.getAnalysis(clip.assetId);
+        const s = an?.audioEvents.find((e) => e.kind === "silence" && e.start >= clip.sourceIn && e.end <= clip.sourceOut && e.end - e.start > 90_000);
+        if (s) {
+          ops.push({ type: "clip.trim", clipId: clip.id, edge: "out", delta: -(s.end - s.start) });
+        }
+      }
+    }
+  }
+  return ops;
+}

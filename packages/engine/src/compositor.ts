@@ -57,6 +57,22 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
  */
 export class Compositor {
   private gl: WebGL2RenderingContext;
+
+  /** Average luma (0..1) of the current framebuffer — strided readback. */
+  sampleLuma(): number {
+    const { width, height } = this.canvas;
+    if (!width || !height) return 0;
+    const buf = new Uint8Array(width * height * 4);
+    this.gl.readPixels(0, 0, width, height, this.gl.RGBA, this.gl.UNSIGNED_BYTE, buf);
+    let sum = 0;
+    const step = 4 * 97; // ~97px stride
+    let n = 0;
+    for (let i = 0; i + 2 < buf.length; i += step) {
+      sum += 0.2126 * buf[i]! + 0.7152 * buf[i + 1]! + 0.0722 * buf[i + 2]!;
+      n++;
+    }
+    return n ? sum / n / 255 : 0;
+  }
   private prog: WebGLProgram;
   private vbo: WebGLBuffer;
   private texCache = new WeakMap<object, WebGLTexture>();

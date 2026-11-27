@@ -10,6 +10,8 @@ export function MediaBin(): React.ReactElement {
   const removeAsset = useEditor((s) => s.removeAsset);
   const missingAssets = useEditor((s) => s.missingAssets);
   const thumbs = useEditor((s) => s.thumbs);
+  const analysis = useEditor((s) => s.analysis);
+  const runAnalysis = useEditor((s) => s.runAnalysis);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const assets = Object.values(project.assets);
@@ -46,6 +48,16 @@ export function MediaBin(): React.ReactElement {
               {missingAssets.includes(a.id) && <span className="mb-missing" title="Media file not found locally — re-import it">⚠ missing</span>}
             </span>
             <span className="mb-dur">{a.durationTicks !== undefined ? `${ticks.toSeconds(a.durationTicks).toFixed(1)}s` : "—"}</span>
+            {(() => {
+              const st = analysis[a.id]?.status;
+              return st
+                ? <span
+                    className={`mb-ana st-${st}`}
+                    title={analysis[a.id]!.errors.map((e) => `${e.stage}: ${e.message}`).join("\n") || st}
+                    onClick={(e) => { e.stopPropagation(); if (st === "failed" || st === "partially_completed") void runAnalysis(a.id); }}
+                  >{st === "completed" ? "✓" : st === "analyzing" ? "…" : st === "pending" ? "○" : "!"}</span>
+                : null;
+            })()}
             <button onClick={() => addToTimeline(a.id)} title="Add to timeline">+</button>
             <button onClick={() => removeAsset(a.id)} title="Remove asset">×</button>
           </div>

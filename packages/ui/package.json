@@ -12,7 +12,9 @@
     "@aiedit/engine": "workspace:*",
     "zustand": "^5.0.2",
     "@aiedit/export": "workspace:*",
-    "@aiedit/template": "workspace:*"
+    "@aiedit/template": "workspace:*",
+    "@aiedit/media-analysis": "workspace:*",
+    "@aiedit/agent": "workspace:*"
   },
   "peerDependencies": {
     "react": ">=18",

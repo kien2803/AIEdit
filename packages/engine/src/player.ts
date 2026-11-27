@@ -91,6 +91,19 @@ export class PreviewPlayer {
     for (const fn of this.listeners) fn(t);
   }
 
+  /**
+   * Render t, wait for media to settle, then measure the composited frame.
+   * Used by the agent review loop — pauses playback and seeks the preview.
+   */
+  async sampleFrame(t: TimeTicks): Promise<{ luma: number }> {
+    this.pause();
+    this.clock.seek(t);
+    this.renderAt(t);
+    await this.waitForMediaReady(1500);
+    this.renderAt(t);
+    return { luma: this.compositor.sampleLuma() };
+  }
+
   /** Render an arbitrary time — the API a headless AI harness would use. */
   renderAt(t: TimeTicks): void {
     const p = this.project;

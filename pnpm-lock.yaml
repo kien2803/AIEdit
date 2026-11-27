@@ -43,6 +43,28 @@ importers:
         specifier: ^6.0.7
         version: 6.4.5(@types/node@26.6.6)
 
+  packages/agent:
+    dependencies:
+      '@aiedit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@aiedit/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@aiedit/media-analysis':
+        specifier: workspace:*
+        version: link:../media-analysis
+      '@aiedit/template':
+        specifier: workspace:*
+        version: link:../template
+    devDependencies:
+      typescript:
+        specifier: ~5.7.2
+        version: 5.7.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9(@types/node@26.6.6)
+
   packages/core:
     dependencies:
       immer:
@@ -88,6 +110,19 @@ importers:
         specifier: ^2.1.8
         version: 2.1.9(@types/node@26.6.6)
 
+  packages/media-analysis:
+    dependencies:
+      '@aiedit/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      typescript:
+        specifier: ~5.7.2
+        version: 5.7.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9(@types/node@26.6.6)
+
   packages/template:
     dependencies:
       '@aiedit/core':
@@ -103,6 +138,9 @@ importers:
 
   packages/ui:
     dependencies:
+      '@aiedit/agent':
+        specifier: workspace:*
+        version: link:../agent
       '@aiedit/core':
         specifier: workspace:*
         version: link:../core
@@ -112,6 +150,9 @@ importers:
       '@aiedit/export':
         specifier: workspace:*
         version: link:../export
+      '@aiedit/media-analysis':
+        specifier: workspace:*
+        version: link:../media-analysis
       '@aiedit/template':
         specifier: workspace:*
         version: link:../template

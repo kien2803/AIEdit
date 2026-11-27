@@ -11,6 +11,14 @@ import { PreviewPlayer } from "@aiedit/engine";
 import { buildExportPlan, buildFramePlan, needsFrameRender, WasmRunner } from "@aiedit/export";
 import { captureTemplate, deserializeTemplate, instantiateTemplate, serializeTemplate, type ParamValues, type Template } from "@aiedit/template";
 import { deleteMedia, getMedia, getPeaks, getThumb, listMediaIds, putMedia, putPeaks, putThumb } from "./mediadb.js";
+import {
+  analyzeAsset as runAnalysisPipeline, IdbAnalysisCache, OpenAITranscription, OpenAIVision,
+  type AssetAnalysis, type AnalysisCache,
+} from "@aiedit/media-analysis";
+import {
+  HeuristicPlanner, LLMPlanner, Orchestrator,
+  type AgentContext, type AgentMode, type AgentRun, type ModelClient,
+} from "@aiedit/agent";
 
 export type Tool = "select" | "blade";
 
@@ -28,10 +36,16 @@ interface EditorState {
   thumbs: Record<string, string>;
   /** Assets whose media blob is not in local storage (e.g. project from another machine). */
   missingAssets: AssetId[];
+  /** Media-intelligence results per asset (analysis lifecycle included). */
+  analysis: Record<AssetId, AssetAnalysis>;
   /** 0..1 while exporting, null when idle. */
   exportProgress: number | null;
   /** Pending AI/rule-based proposals awaiting review. */
   proposals: Proposal[];
+  /** Agent workspace: current mode + live run (snapshot updated per event). */
+  agentMode: AgentMode | "manual";
+  agentRun: AgentRun | null;
+  agentBusy: boolean;
   /** Session-level events (proposal shown/accepted/rejected) → corpus. */
   sessionEvents: SessionEvent[];
   templates: Template[];
@@ -60,6 +74,8 @@ interface EditorState {
 
   importFiles(files: FileList | File[]): Promise<void>;
   removeAsset(assetId: AssetId): void;
+  /** (Re)run media intelligence on an asset. */
+  runAnalysis(assetId: AssetId, blob?: Blob): Promise<void>;
   addToTimeline(assetId: string): void;
   dropOnTimeline(assetId: string, at: TimeTicks, trackIndex: number): void;
   addTextClip(): void;
@@ -75,6 +91,11 @@ interface EditorState {
   proposeOps(ops: Op[], rationale: string, label: string): string;
   acceptProposal(id: string): void;
   rejectProposal(id: string): void;
+  setAgentMode(mode: AgentMode | "manual"): void;
+  runAgent(goal: string): Promise<void>;
+  pauseAgent(): void;
+  resumeAgent(): void;
+  cancelAgent(): void;
   proposeSilenceCuts(clipId: ClipId): void;
   deleteTemplate(id: string): void;
   saveProject(): void;
@@ -88,7 +109,27 @@ interface EditorState {
 let clipboard: import("@aiedit/core").Clip[] = [];
 
 const AUTOSAVE_KEY = "aiedit.autosave.v1";
+
+/** Live orchestrator — one run at a time (single writer on the timeline). */
+let agentOrch: Orchestrator | null = null;
+
+/** OpenAI-compatible chat client for the LLM planner. */
+function modelClientFor(cfg: { baseURL: string; model: string; apiKey: string }): ModelClient {
+  return {
+    chat: async (messages) => {
+      const res = await fetch(`${cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
+        body: JSON.stringify({ model: cfg.model, messages, temperature: 0.3, response_format: { type: "json_object" } }),
+      });
+      if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      const data = await res.json();
+      return String(data.choices?.[0]?.message?.content ?? "{}");
+    },
+  };
+}
 const IMAGE_DEFAULT_DURATION = sec(5);
+const analysisCache: AnalysisCache = new IdbAnalysisCache();
 let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionRestored = false;
 /** object URLs handed to the engine — revoked when the project is swapped out. */
@@ -130,6 +171,11 @@ export const useEditor = create<EditorState>((set, get) => {
       }
     }
     setFn({ peaks, thumbs });
+    // restore cached analyses alongside media
+    void Promise.all(Object.keys(p.assets).map(async (id) => {
+      const a = await analysisCache.get(id);
+      if (a) setFn({ analysis: { ...get().analysis, [id]: a } });
+    }));
     return missing;
   };
 
@@ -162,9 +208,13 @@ export const useEditor = create<EditorState>((set, get) => {
     peaks: {},
     thumbs: {},
     missingAssets: [],
+    analysis: {},
     exportProgress: null,
     templates: loadTemplates(),
     proposals: [],
+    agentMode: "manual" as const,
+    agentRun: null,
+    agentBusy: false,
     sessionEvents: [],
     llm: loadLLM(),
     setLLM: (v) => {
@@ -292,6 +342,9 @@ export const useEditor = create<EditorState>((set, get) => {
               patch: { analysis: [{ kind: "silence", segments: silence }] },
             }], "detect silence");
           }
+          // full media intelligence (frames/scenes/onsets + optional remote
+          // transcription/vision) — runs after peaks so silence lands once
+          void get().runAnalysis(asset.id, file);
         }).catch(() => {});
       }
     },
@@ -311,6 +364,35 @@ export const useEditor = create<EditorState>((set, get) => {
       delete peaks[assetId];
       delete thumbs[assetId];
       set({ peaks, thumbs });
+    },
+
+    runAnalysis: async (assetId, blob) => {
+      const s = get();
+      const asset = s.project.assets[assetId];
+      if (!asset) return;
+      const b = blob ?? (await getMedia(assetId));
+      if (!b) return;
+      const cfg = s.llm;
+      const hasRemote = cfg.apiKey && cfg.baseURL;
+      const result = await runAnalysisPipeline(asset, b, {
+        cache: analysisCache,
+        peaks: s.peaks[assetId] ?? null,
+        decodePeaks: computePeaks,
+        transcription: hasRemote ? new OpenAITranscription({ baseURL: cfg.baseURL, apiKey: cfg.apiKey, model: "whisper-1" }) : null,
+        vision: hasRemote ? new OpenAIVision({ baseURL: cfg.baseURL, apiKey: cfg.apiKey, model: cfg.model }) : null,
+      });
+      set({ analysis: { ...get().analysis, [assetId]: result } });
+      // mirror compact results into the project model → serialized + op-logged
+      const tracks: AnalysisTrack[] = [];
+      const silence = result.audioEvents.filter((e) => e.kind === "silence");
+      if (silence.length) tracks.push({ kind: "silence", segments: silence.map((e) => ({ start: e.start, end: e.end, score: 1 - e.level })) });
+      const onsets = result.audioEvents.filter((e) => e.kind === "onset");
+      if (onsets.length) tracks.push({ kind: "onsets", segments: onsets.map((e) => ({ start: e.start, end: e.end, score: e.level })) });
+      if (result.scenes.length) tracks.push({ kind: "scenes", segments: result.scenes.map((sg) => ({ start: sg.start, end: sg.end, score: 1, ...(sg.description ? { data: { text: sg.description } } : {}) })) });
+      if (result.transcript.length) tracks.push({ kind: "speech", segments: result.transcript.map((t) => ({ start: t.start, end: t.end, score: 1, data: { text: t.text, ...(t.speaker ? { speaker: t.speaker } : {}) } })) });
+      if (tracks.length) {
+        get().dispatch([{ type: "asset.set", assetId, patch: { analysis: tracks } }], "media analysis");
+      }
     },
 
     addToTimeline: (assetId) => {
@@ -529,6 +611,55 @@ export const useEditor = create<EditorState>((set, get) => {
 
     /** Legacy alias → now routes through the proposal review flow. */
     cutSilences: (clipId) => get().proposeSilenceCuts(clipId),
+
+    setAgentMode: (agentMode) => set({ agentMode }),
+
+    runAgent: async (goal) => {
+      if (agentOrch || !goal.trim()) return;
+      set({ agentBusy: true });
+      const agentCtx: AgentContext = {
+        getProject: () => get().project,
+        getAnalysis: (assetId) => get().analysis[assetId] ?? null,
+        analyze: async (assetId) => {
+          await get().runAnalysis(assetId);
+          return get().analysis[assetId] ?? null;
+        },
+        applyOps: (ops, label, mode) => {
+          const check = validateOps(get().project, ops);
+          if (!check.ok) throw new Error(check.issues[0]?.message ?? "invalid ops");
+          if (mode === "assist") {
+            return { applied: ops.length, proposalId: get().proposeOps(ops, `Agent plan: ${goal.slice(0, 60)}`, label) };
+          }
+          get().dispatch(ops, label);
+          return { applied: ops.length };
+        },
+        renderFrame: (t) => {
+          const p = get().player;
+          return p ? p.sampleFrame(t) : Promise.resolve(null);
+        },
+        newId,
+      };
+      const cfg = get().llm;
+      const planner = cfg.apiKey
+        ? new LLMPlanner(modelClientFor(cfg))
+        : new HeuristicPlanner();
+      const uiMode = get().agentMode;
+      const mode: AgentMode = uiMode === "manual" ? "autopilot" : uiMode;
+      agentOrch = new Orchestrator({
+        ctx: agentCtx, planner,
+        onEvent: (run) => set({ agentRun: { ...run, history: [...run.history], toolCalls: [...run.toolCalls] } }),
+      });
+      try {
+        await agentOrch.start(goal, mode);
+      } finally {
+        agentOrch = null;
+        set({ agentBusy: false });
+      }
+    },
+
+    pauseAgent: () => agentOrch?.pause(),
+    resumeAgent: () => agentOrch?.resume(),
+    cancelAgent: () => agentOrch?.cancel(),
 
     /** Rule-based proposal: cut silent ranges + ripple, presented for review. */
     proposeSilenceCuts: (clipId) => {

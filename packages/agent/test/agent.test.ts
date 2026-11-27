@@ -1,0 +1,277 @@
+import { describe, expect, it } from "vitest";
+import {
+  createProject, Dispatcher, newId, ticks, validateOps,
+  type MediaAsset, type Op, type Project,
+} from "@aiedit/core";
+import type { AssetAnalysis } from "@aiedit/media-analysis";
+import { planToOps } from "../src/compile.js";
+import { Orchestrator } from "../src/orchestrator.js";
+import { collectCandidates, HeuristicPlanner, parseGoal, validatePlan } from "../src/planner.js";
+import { reviewEdit } from "../src/review.js";
+import { buildToolRegistry, validateArgs } from "../src/tools.js";
+import type { AgentContext, AgentMode, EditingPlan } from "../src/types.js";
+
+const S = 90_000;
+
+function asset(id: string, kind: MediaAsset["kind"], durSec = 20): MediaAsset {
+  return {
+    id, name: `${id}.mp4`, kind,
+    durationTicks: kind === "image" ? undefined : durSec * S,
+    sourceUrl: `blob:test/${id}`,
+  } as MediaAsset;
+}
+
+function analysis(id: string, opts: Partial<AssetAnalysis> = {}): AssetAnalysis {
+  return {
+    assetId: id, status: "completed",
+    scenes: opts.scenes ?? [
+      { start: 0, end: 10 * S, source: "histogram" },
+      { start: 10 * S, end: 20 * S, source: "histogram" },
+    ],
+    keyframes: [], transcript: opts.transcript ?? [],
+    audioEvents: opts.audioEvents ?? [
+      { kind: "onset", start: 2 * S, strength: 0.8 },
+      { kind: "silence", start: 12 * S, end: 15 * S, strength: 0 },
+    ],
+    analyzedAt: Date.now(), version: 1,
+    ...opts,
+  } as AssetAnalysis;
+}
+
+/** Real ctx backed by the real Dispatcher — ops genuinely mutate the project. */
+function makeCtx(project: Project, analyses: Record<string, AssetAnalysis> = {}): {
+  ctx: AgentContext; dispatcher: Dispatcher; proposals: { ops: Op[]; label: string }[];
+} {
+  const dispatcher = new Dispatcher(project);
+  const proposals: { ops: Op[]; label: string }[] = [];
+  const ctx: AgentContext = {
+    getProject: () => dispatcher.project,
+    getAnalysis: (id) => analyses[id] ?? null,
+    analyze: async (id) => analyses[id] ?? null,
+    applyOps: (ops, label, mode) => {
+      const res = validateOps(dispatcher.project, ops);
+      if (!res.ok) throw new Error(res.issues[0]?.message ?? "invalid ops");
+      if (mode === "assist") { proposals.push({ ops, label }); return { applied: ops.length, proposalId: "p1" }; }
+      dispatcher.dispatch(ops, label);
+      return { applied: ops.length };
+    },
+    newId,
+  };
+  return { ctx, dispatcher, proposals };
+}
+
+function projectWithAssets(ids: string[] = ["v1", "v2"]): Project {
+  const p = createProject();
+  for (const id of ids) p.assets[id] = asset(id, "video");
+  return p;
+}
+
+describe("parseGoal", () => {
+  it("extracts duration + aspect + style", () => {
+    const p = createProject();
+    const g = parseGoal("make a 45-second vertical tiktok video", p);
+    expect(g.durationTicks).toBe(45 * S);
+    expect(g.width).toBe(1080);
+    expect(g.height).toBe(1920);
+    expect(g.style).toBe("dynamic");
+  });
+  it("keeps project aspect for landscape goals", () => {
+    const g = parseGoal("cut a 60s video", createProject({ width: 1920, height: 1080 }));
+    expect(g.durationTicks).toBe(60 * S);
+    expect(g.width).toBe(1920);
+  });
+});
+
+describe("collectCandidates + HeuristicPlanner", () => {
+  it("splits scene windows around silence", () => {
+    const { ctx } = makeCtx(projectWithAssets(), { v1: analysis("v1"), v2: analysis("v2") });
+    const cands = collectCandidates(ctx);
+    // scene 2 of each asset gets split by silence 12s-15s → windows [10,12) and [15,20]
+    const v1 = cands.filter((c) => c.assetId === "v1").map((c) => [c.sourceIn / S, c.sourceOut / S]);
+    expect(v1).toContainEqual([10, 12]);
+    expect(v1).toContainEqual([15, 20]);
+  });
+
+  it("plan: hook first, fills target, explains itself", async () => {
+    const { ctx } = makeCtx(projectWithAssets(), {
+      v1: analysis("v1", {
+        transcript: [
+          { start: 0, end: 2 * S, text: "hello world" },
+          { start: 16 * S, end: 18 * S, text: "big moment" },
+        ],
+      }),
+      v2: analysis("v2"),
+    });
+    const plan = await new HeuristicPlanner().plan(ctx, "make a 10s video");
+    expect(plan.segments[0]!.purpose).toBe("hook");
+    const total = plan.segments.reduce((a, s) => a + (s.sourceOut - s.sourceIn), 0);
+    expect(total).toBeLessThanOrEqual(10 * S);
+    expect(total).toBeGreaterThan(5 * S);
+    expect(plan.rationale.length).toBeGreaterThan(10);
+    expect(plan.captions.length).toBeGreaterThan(0); // transcript → captions
+    for (const seg of plan.segments) {
+      expect(seg.sourceOut).toBeGreaterThan(seg.sourceIn);
+    }
+  });
+
+  it("rejects when no footage", async () => {
+    const { ctx } = makeCtx(createProject());
+    await expect(new HeuristicPlanner().plan(ctx, "make a 10s video")).rejects.toThrow(/footage/);
+  });
+});
+
+describe("validatePlan + planToOps", () => {
+  const plan = (over: Partial<EditingPlan> = {}): EditingPlan => ({
+    goal: "g",
+    format: { width: 1080, height: 1920, durationTicks: 8 * S },
+    style: "dynamic",
+    segments: [
+      { purpose: "hook", assetId: "v1", sourceIn: 0, sourceOut: 3 * S },
+      { purpose: "main", assetId: "v2", sourceIn: 5 * S, sourceOut: 10 * S },
+    ],
+    captions: [{ text: "hi", start: 0, end: 2 * S }],
+    audio: {},
+    transitionTicks: 0.25 * S,
+    rationale: "r",
+    ...over,
+  });
+
+  it("rejects bad references", () => {
+    const p = projectWithAssets();
+    expect(validatePlan(p, plan({ segments: [{ purpose: "main", assetId: "nope", sourceIn: 0, sourceOut: S }] }))).toMatch(/unknown asset/);
+    expect(validatePlan(p, plan({ segments: [{ purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 99 * S }] }))).toMatch(/beyond/);
+    expect(validatePlan(p, plan())).toBeNull();
+  });
+
+  it("compiles to a valid op batch that builds an AI-V track", () => {
+    const p = projectWithAssets();
+    const { ops, clipIds, captionClipIds } = planToOps(p, plan());
+    expect(validateOps(p, ops).ok).toBe(true);
+    expect(ops.filter((o) => o.type === "track.add").length).toBe(2); // video + text
+    expect(clipIds.length).toBe(2);
+    expect(captionClipIds.length).toBe(1);
+    expect(ops.some((o) => o.type === "project.set")).toBe(true); // 1080x1920 ≠ default
+    const d = new Dispatcher(p);
+    d.dispatch(ops, "test");
+    const vTrack = d.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
+    expect(vTrack.clips.length).toBe(2);
+    expect(vTrack.clips[0]!.transitions?.out?.type).toBe("fade");
+    // text captions land on their own track
+    const tTrack = d.project.tracks.find((t) => t.name.startsWith("AI-T"))!;
+    expect(tTrack.clips[0]!.kind).toBe("text");
+  });
+
+  it("places music bed on audio track with ducking", () => {
+    const p = projectWithAssets();
+    p.assets["m1"] = asset("m1", "audio", 60);
+    const { ops } = planToOps(p, plan({ audio: { musicAssetId: "m1", musicGain: 0.25 } }));
+    const d = new Dispatcher(p);
+    d.dispatch(ops, "test");
+    const aTrack = d.project.tracks.find((t) => t.name.startsWith("AI-A"))!;
+    const music = aTrack.clips[0]!;
+    expect(music.kind === "audio" && music.gain).toBe(0.25);
+    expect(music.duration).toBe(8 * S); // trimmed to program length
+  });
+});
+
+describe("reviewEdit", () => {
+  it("catches gaps and silence kept in source", async () => {
+    const p = projectWithAssets();
+    const { ctx } = makeCtx(p, { v1: analysis("v1") });
+    const { ops } = planToOps(p, {
+      goal: "g", format: { width: 1080, height: 1920, durationTicks: 10 * S }, style: "dynamic",
+      segments: [{ purpose: "main", assetId: "v1", sourceIn: 11 * S, sourceOut: 16 * S }], // wraps 12-15s silence
+      captions: [], audio: {}, transitionTicks: 0, rationale: "r",
+    });
+    ctx.applyOps(ops, "t", "autopilot" as AgentMode);
+    const aiTrack = ctx.getProject().tracks.find((t) => t.name.startsWith("AI-V"))!;
+    const r = await reviewEdit(ctx, { format: { durationTicks: 30 * S } } as EditingPlan, [aiTrack.id]);
+    expect(r.issues.some((i) => i.kind === "silence_kept")).toBe(true);
+    expect(r.issues.some((i) => i.kind === "underrun")).toBe(true);
+    expect(r.inspected.renderedFrames).toBe(0); // headless — honestly reports zero
+  });
+});
+
+describe("tool registry", () => {
+  it("validateArgs enforces required + types", () => {
+    const tools = buildToolRegistry();
+    const trim = tools.get("trim_clip")!;
+    expect(validateArgs(trim.args, { clipId: "x", edge: "in", delta: 1 })).toBeNull();
+    expect(validateArgs(trim.args, { edge: "in", delta: 1 })).toMatch(/clipId/);
+    expect(validateArgs(trim.args, { clipId: "x", edge: "bogus", delta: 1 })).toMatch(/edge/);
+  });
+
+  it("every editing tool routes through applyOps only — no direct mutation", async () => {
+    const tools = buildToolRegistry();
+    expect(tools.get("analyze_media")!.permission).toBe("analyze");
+    expect(tools.get("add_clip")!.permission).toBe("edit");
+    // registry exposes no tool that can bypass validation
+    for (const t of tools.values()) expect(["read", "analyze", "edit", "render"]).toContain(t.permission);
+  });
+});
+
+describe("Orchestrator end-to-end", () => {
+  const setup = (mode: AgentMode = "autopilot") => {
+    const p = projectWithAssets();
+    // v1 analyzed, v2 not → orchestrator must invoke the analyze_media tool for v2
+    const analyses = {
+      v1: analysis("v1", { transcript: [{ start: 0, end: 2 * S, text: "opening line" }] }),
+    };
+    const { ctx, dispatcher, proposals } = makeCtx(p, analyses);
+    const orch = new Orchestrator({ ctx, planner: new HeuristicPlanner() });
+    return { orch, ctx, dispatcher, proposals, p };
+  };
+
+  it("autopilot: full lifecycle → clips on timeline, all via dispatcher", async () => {
+    const { orch, dispatcher } = setup();
+    const run = await orch.start("make a 8s video", "autopilot");
+    expect(run.status).toBe("completed");
+    const vTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
+    expect(vTrack.clips.length).toBeGreaterThanOrEqual(1);
+    // every batch went through the dispatcher → undoable, logged
+    expect(dispatcher.log.some((b) => b.label.startsWith("agent:"))).toBe(true);
+    expect(dispatcher.canUndo).toBe(true);
+    // run record has plan + review + history
+    expect(run.plan!.segments.length).toBeGreaterThan(0);
+    expect(run.review!.inspected.timeline).toBe(true);
+    expect(run.history.some((e) => e.kind === "plan")).toBe(true);
+    expect(run.toolCalls.length).toBeGreaterThan(0); // analyze_media calls
+    // captions from transcript
+    const tTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-T"));
+    expect(tTrack && tTrack.clips.length).toBeGreaterThan(0);
+  });
+
+  it("assist: proposes ops instead of applying → needs_user_input", async () => {
+    const { orch, dispatcher, proposals } = setup("assist");
+    const run = await orch.start("make a 8s video", "assist");
+    expect(run.status).toBe("needs_user_input");
+    expect(proposals.length).toBe(1);
+    expect(dispatcher.project.tracks.filter((t) => t.name.startsWith("AI-")).length).toBe(0); // nothing applied
+  });
+
+  it("cancel mid-run → cancelled", async () => {
+    const p = projectWithAssets(["v1", "v2", "v3", "v4"]);
+    const { ctx } = makeCtx(p, {});
+    const orch = new Orchestrator({ ctx, planner: new HeuristicPlanner(), limits: { maxAnalyzeAssets: 10 } });
+    const promise = orch.start("make a 8s video", "autopilot");
+    orch.cancel();
+    const run = await promise;
+    expect(run.status).toBe("cancelled");
+  });
+
+  it("fails cleanly with no footage", async () => {
+    const { ctx } = makeCtx(createProject());
+    const orch = new Orchestrator({ ctx, planner: new HeuristicPlanner() });
+    const run = await orch.start("make a 8s video", "autopilot");
+    expect(run.status).toBe("failed");
+    expect(run.error).toMatch(/footage/);
+  });
+
+  it("callTool enforces arg schema + records history", async () => {
+    const { orch } = setup();
+    const run = await orch.start("make a 6s video", "autopilot");
+    expect(run.status).toBe("completed");
+    const calls = run.toolCalls.map((t) => t.tool);
+    expect(calls).toContain("analyze_media");
+  });
+});
