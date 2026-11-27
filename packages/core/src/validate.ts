@@ -11,7 +11,7 @@ import { applyOps } from "./ops.js";
 /** Ops an AI assistant may emit. Mutations beyond this need human action. */
 export const AI_ALLOWED_OPS: ReadonlySet<string> = new Set([
   "asset.set",
-  "track.add", "track.set",
+  "track.add", "track.set", "track.reorder",
   "clip.add", "clip.remove", "clip.replace", "clip.move", "clip.trim",
   "clip.split", "clip.setSpeed", "clip.set",
   "effect.add", "effect.remove", "effect.setParam",
@@ -55,6 +55,7 @@ function shapeIssue(op: Record<string, unknown>): string | null {
     case "project.set": return isObj(op["patch"]) ? null : "missing patch";
     case "track.add": return isObj(op["track"]) && isStr((op["track"] as Record<string, unknown>)["id"]) ? null : "track must have an id";
     case "track.remove": case "track.set": return id("trackId") ? null : "missing trackId";
+    case "track.reorder": return id("trackId") && Number.isInteger(op["index"]) ? null : "trackId + integer index required";
     case "clip.add": return id("trackId") ? (clipOk ? null : "clip missing id/duration") : "missing trackId";
     case "clip.remove": case "clip.replace": case "clip.move": case "clip.trim":
     case "clip.split": case "clip.setSpeed": case "clip.set":
@@ -77,7 +78,7 @@ function refIssue(project: Project, op: Op, created: { assets: Set<string>; trac
     case "asset.add": created.assets.add(op.asset.id); return null;
     case "asset.remove": case "asset.set": return assetOk(op.assetId) ? null : `unknown asset ${op.assetId}`;
     case "track.add": created.tracks.add(op.track.id); return null;
-    case "track.remove": case "track.set": return trackOk(op.trackId) ? null : `unknown track ${op.trackId}`;
+    case "track.remove": case "track.set": case "track.reorder": return trackOk(op.trackId) ? null : `unknown track ${op.trackId}`;
     case "clip.add": {
       if (!trackOk(op.trackId)) return `unknown track ${op.trackId}`;
       const c = op.clip;

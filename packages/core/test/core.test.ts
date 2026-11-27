@@ -35,6 +35,19 @@ describe("time", () => {
 });
 
 describe("ops", () => {
+  it("track.reorder moves a track to the target index", () => {
+    const p = createProject();
+    p.tracks.push(createTrack("video", "A", "tA"), createTrack("video", "B", "tB"), createTrack("text", "C", "tC"));
+    const next = applyOps(p, [{ type: "track.reorder", trackId: "tC", index: 0 }]).next;
+    expect(next.tracks.map((t) => t.id)).toEqual(["tC", "tA", "tB"]);
+    // clamps out-of-range indices instead of corrupting order
+    const clamped = applyOps(next, [{ type: "track.reorder", trackId: "tC", index: 99 }]).next;
+    expect(clamped.tracks.map((t) => t.id)).toEqual(["tA", "tB", "tC"]);
+    // inverse restores the previous index
+    const inv = applyOps(next, [{ type: "track.reorder", trackId: "tC", index: 2 }]).inverse;
+    expect(applyOps(clamped, inv).next.tracks.map((t) => t.id)).toEqual(["tC", "tA", "tB"]);
+  });
+
   it("add + remove roundtrip", () => {
     const { p, trackId } = fixtureProject();
     const next = addClip(p, trackId);

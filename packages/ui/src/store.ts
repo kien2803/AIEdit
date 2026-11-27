@@ -10,7 +10,10 @@ import {
 import { PreviewPlayer } from "@aiedit/engine";
 import { buildExportPlan, buildFramePlan, needsFrameRender, WasmRunner } from "@aiedit/export";
 import { captureTemplate, deserializeTemplate, instantiateTemplate, serializeTemplate, type ParamValues, type Template } from "@aiedit/template";
-import { deleteMedia, getMedia, getPeaks, getThumb, listMediaIds, putMedia, putPeaks, putThumb } from "./mediadb.js";
+import {
+  deleteMedia, getMedia, getPeaks, getThumb, listMediaIds, putMedia, putPeaks, putThumb,
+  putSnapshot, listSnapshots, deleteSnapshot as dbDeleteSnapshot, type SnapshotRecord,
+} from "./mediadb.js";
 import {
   analyzeAsset as runAnalysisPipeline, IdbAnalysisCache, OpenAITranscription, OpenAIVision,
   ANALYSIS_SCHEMA_VERSION,
@@ -632,13 +635,12 @@ export const useEditor = create<EditorState>((set, get) => {
     runAgent: async (goal) => {
       if (agentOrch || !goal.trim()) return;
       // snapshot before autonomous editing — user can roll back the whole run
-      set({
-        agentBusy: true,
-        snapshots: [
-          { id: newId("snap"), label: `Before agent: ${goal.slice(0, 40)}`, at: Date.now(), project: JSON.parse(JSON.stringify(get().project)) as Project },
-          ...get().snapshots,
-        ].slice(0, 8),
-      });
+      const preRun = {
+        id: newId("snap"), label: `Before agent: ${goal.slice(0, 40)}`, at: Date.now(),
+        project: JSON.parse(JSON.stringify(get().project)) as Project,
+      };
+      set({ agentBusy: true, snapshots: [preRun, ...get().snapshots].slice(0, 8) });
+      void putSnapshot(preRun).catch(() => {});
       const agentCtx: AgentContext = {
         getProject: () => get().project,
         getAnalysis: (assetId) => get().analysis[assetId] ?? null,
@@ -666,6 +668,67 @@ export const useEditor = create<EditorState>((set, get) => {
           new OpenAIVision({ baseURL: get().llm.baseURL, apiKey: get().llm.apiKey, model: get().llm.model })
             .describe(frames, opts);
       }
+      // actual output audio: OfflineAudioContext mix of the timeline region —
+      // mirrors applyAudioState (clip.gain × fade ramps, muted tracks skipped)
+      agentCtx.renderAudio = async (start, end) => {
+        const p = get().project;
+        const span = ticks.toSeconds(end - start);
+        if (span <= 0 || typeof OfflineAudioContext === "undefined") return null;
+        const sr = 44100;
+        const octx = new OfflineAudioContext(2, Math.ceil(span * sr), sr);
+        let any = false;
+        for (const track of p.tracks) {
+          if (track.muted) continue;
+          for (const clip of track.clips) {
+            if (clip.kind !== "video" && clip.kind !== "audio") continue;
+            if (clip.gain <= 0 || !clip.enabled) continue;
+            const cEnd = clip.start + clip.duration;
+            if (cEnd <= start || clip.start >= end) continue;
+            const blob = await getMedia(clip.assetId).catch(() => null);
+            if (!blob) continue;
+            let buf: AudioBuffer;
+            try { buf = await octx.decodeAudioData(await blob.arrayBuffer()); } catch { continue; }
+            const src = octx.createBufferSource();
+            src.buffer = buf;
+            src.playbackRate.value = clip.speed;
+            // where this render slice lands inside the clip's source
+            const lead = Math.max(0, start - clip.start);
+            const srcOffset = ticks.toSeconds(clip.sourceIn) + ticks.toSeconds(lead) * clip.speed;
+            const t0 = Math.max(0, ticks.toSeconds(clip.start - start));
+            const t1 = t0 + ticks.toSeconds(Math.min(cEnd, end) - Math.max(clip.start, start));
+            if (t1 - t0 <= 0) continue;
+            // fade envelope — same math as applyAudioState, sampled at 100Hz
+            const g = octx.createGain();
+            const n = Math.max(2, Math.ceil((t1 - t0) * 100));
+            const curve = new Float32Array(n);
+            const fadeIn = clip.fadeIn ?? 0, fadeOut = clip.fadeOut ?? 0;
+            for (let i = 0; i < n; i++) {
+              const local = lead + ticks.fromSeconds((i / (n - 1)) * (t1 - t0));
+              let fade = 1;
+              if (fadeIn > 0) fade = Math.min(fade, local / fadeIn);
+              if (fadeOut > 0) fade = Math.min(fade, (clip.duration - local) / fadeOut);
+              curve[i] = clip.gain * Math.max(0, Math.min(1, fade));
+            }
+            g.gain.setValueCurveAtTime(curve, t0, t1 - t0);
+            src.connect(g).connect(octx.destination);
+            src.start(t0, srcOffset, (t1 - t0) * clip.speed);
+            any = true;
+          }
+        }
+        if (!any) return { peak: 0, rms: 0 };
+        const rendered = await octx.startRendering();
+        let peak = 0, sumSq = 0, n = 0;
+        for (let ch = 0; ch < rendered.numberOfChannels; ch++) {
+          const d = rendered.getChannelData(ch);
+          const step = Math.max(1, Math.floor(d.length / 200_000));
+          for (let i = 0; i < d.length; i += step) {
+            const v = Math.abs(d[i]!);
+            if (v > peak) peak = v;
+            sumSq += v * v; n++;
+          }
+        }
+        return { peak, rms: n ? Math.sqrt(sumSq / n) : 0 };
+      };
       const cfg = get().llm;
       const planner = cfg.apiKey
         ? new MultiRolePlanner(modelClientFor(cfg))
@@ -689,12 +752,16 @@ export const useEditor = create<EditorState>((set, get) => {
     cancelAgent: () => agentOrch?.cancel(),
 
     saveSnapshot: (label) => {
-      set({
-        snapshots: [
-          { id: newId("snap"), label: label || `Snapshot ${new Date().toLocaleTimeString()}`, at: Date.now(), project: JSON.parse(JSON.stringify(get().project)) as Project },
-          ...get().snapshots,
-        ].slice(0, 8),
-      });
+      const rec: SnapshotRecord = {
+        id: newId("snap"),
+        label: label || `Snapshot ${new Date().toLocaleTimeString()}`,
+        at: Date.now(),
+        project: JSON.parse(JSON.stringify(get().project)) as Project,
+      };
+      set({ snapshots: [rec, ...get().snapshots].slice(0, 8) });
+      void putSnapshot(rec).catch(() => {});
+      // trim persisted store to the same cap
+      for (const s of get().snapshots.slice(8)) void dbDeleteSnapshot(s.id).catch(() => {});
     },
 
     restoreSnapshot: (id) => {
@@ -710,6 +777,7 @@ export const useEditor = create<EditorState>((set, get) => {
 
     deleteSnapshot: (id) => {
       set({ snapshots: get().snapshots.filter((s) => s.id !== id) });
+      void dbDeleteSnapshot(id).catch(() => {});
     },
 
     /** Rule-based proposal: cut silent ranges + ripple, presented for review. */
@@ -821,6 +889,8 @@ export const useEditor = create<EditorState>((set, get) => {
     restoreSession: async () => {
       if (sessionRestored) return;
       sessionRestored = true;
+      // restore persisted version snapshots alongside the project
+      void listSnapshots().then((s) => { if (s.length) set({ snapshots: s as { id: string; label: string; at: number; project: Project }[] }); }).catch(() => {});
       try {
         const raw = localStorage.getItem(AUTOSAVE_KEY);
         if (!raw) return;

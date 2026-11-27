@@ -23,22 +23,27 @@ export async function reviewEdit(
   const clips = vTracks.flatMap((t) => t.clips).sort((a, b) => a.start - b.start);
 
   // --- structural ---
+  // review is scoped to the AI region only: [first clip start, union end] —
+  // user content before/after is not the agent's responsibility
+  let regionStart = 0 as TimeTicks, regionEnd = 0 as TimeTicks;
   if (!clips.length) {
     issues.push({ kind: "gap", severity: "error", message: "AI video track is empty" });
   } else {
-    let cursor = 0;
+    regionStart = clips[0]!.start;
+    let cursor = regionStart;
     for (const c of clips) {
       if (c.start > cursor + 4500) {
         issues.push({ kind: "gap", severity: "error", at: cursor, message: `black gap ${ticks.toSeconds(cursor).toFixed(1)}s→${ticks.toSeconds(c.start).toFixed(1)}s` });
       }
       cursor = Math.max(cursor, clipEnd(c));
     }
-    const end = cursor;
+    regionEnd = cursor;
+    const dur = regionEnd - regionStart;
     const target = plan.format.durationTicks;
-    if (end > target + 90_000) {
-      issues.push({ kind: "overrun", severity: "warn", at: end, message: `runs ${(ticks.toSeconds(end - target)).toFixed(1)}s over target` });
-    } else if (end < target - 180_000) {
-      issues.push({ kind: "underrun", severity: "warn", at: end, message: `${(ticks.toSeconds(target - end)).toFixed(1)}s short of target` });
+    if (dur > target + 90_000) {
+      issues.push({ kind: "overrun", severity: "warn", at: regionEnd, message: `runs ${(ticks.toSeconds(dur - target)).toFixed(1)}s over target` });
+    } else if (dur < target - 180_000) {
+      issues.push({ kind: "underrun", severity: "warn", at: regionEnd, message: `${(ticks.toSeconds(target - dur)).toFixed(1)}s short of target` });
     }
   }
 
@@ -122,12 +127,13 @@ export async function reviewEdit(
       if (c.transitions?.out?.type === "dip-black") w.push([clipEnd(c) - c.transitions.out.duration, clipEnd(c)]);
       return w;
     });
-    const end = timelineEnd(p);
-    const n = Math.min(opts.frameSamples ?? 8, Math.max(2, Math.floor(ticks.toSeconds(end))));
+    const end = regionEnd > regionStart ? regionEnd : timelineEnd(p);
+    const span = end - regionStart;
+    const n = Math.min(opts.frameSamples ?? 8, Math.max(2, Math.floor(ticks.toSeconds(span))));
     const sampled: { at: TimeTicks; luma: number; dataUrl?: string }[] = [];
     let prevLuma: number | null = null;
     for (let i = 0; i < n; i++) {
-      const t = Math.round(((i + 0.5) / n) * end) as TimeTicks;
+      const t = Math.round(regionStart + ((i + 0.5) / n) * span) as TimeTicks;
       const f = await ctx.renderFrame(t).catch(() => null);
       if (!f) continue;
       renderedFrames++;
@@ -164,9 +170,25 @@ export async function reviewEdit(
     }
   }
 
+  // --- ACTUAL output audio: render the mix, measure what the viewer hears ---
+  let outputAudio = false;
+  if (ctx.renderAudio && regionEnd > regionStart) {
+    const span = Math.min(regionEnd - regionStart, ticks.fromSeconds(120) as TimeTicks); // bound render cost
+    const m = await ctx.renderAudio(regionStart, regionStart + span).catch(() => null);
+    if (m) {
+      outputAudio = true;
+      if (m.peak > 0.98) {
+        issues.push({ kind: "audio_loud", severity: "warn", at: regionStart, message: `mixed output peaks at ${m.peak.toFixed(2)} — clipping` });
+      }
+      if (m.rms < 0.005 && clips.some((c) => c.kind === "video" || c.kind === "audio")) {
+        issues.push({ kind: "audio_gap", severity: "warn", at: regionStart, message: `rendered output is near-silent (rms ${m.rms.toFixed(4)}) over the AI region` });
+      }
+    }
+  }
+
   const ok = !issues.some((i) => i.severity === "error");
   return {
     ok, issues,
-    inspected: { timeline: true, renderedFrames, audioEvents: true, visionFrames },
+    inspected: { timeline: true, renderedFrames, audioEvents: true, visionFrames, outputAudio },
   };
 }

@@ -1,6 +1,7 @@
 import { ticks, type AssetId, type Project, type TimeTicks } from "@aiedit/core";
 import { alignCaptions, loudnessStats, textMatchScore, type AssetAnalysis } from "@aiedit/media-analysis";
 import type { AgentContext, EditingPlan, PlanCaption, PlanSegment } from "./types.js";
+import { segmentOverlap } from "./compile.js";
 
 /**
  * Planners produce an EditingPlan — a structured decision list, compiled to
@@ -175,17 +176,25 @@ export class HeuristicPlanner implements EditPlanner {
     // sentence-boundary aware — not raw ASR segments pasted 1:1)
     const captions: PlanCaption[] = [];
     if (g.wantsCaptions) {
-      let cursor = 0;
+      // cursor must mirror compile.ts EXACTLY — same-asset cuts overlap by
+      // segmentOverlap, so captions stay in sync with what actually renders
+      const tt = g.style === "dynamic" ? ticks.fromSeconds(0.25) : ticks.fromSeconds(0.5);
+      let cursor = 0, prevAssetId: string | null = null, prevDur = 0;
       for (const seg of segments) {
+        const dur = seg.sourceOut - seg.sourceIn;
+        const overlap = segmentOverlap(prevAssetId, seg.assetId, prevDur, dur, tt);
+        const segStart = Math.max(0, cursor - overlap);
         const an = ctx.getAnalysis(seg.assetId);
         const src = an?.transcript.filter((t) => t.end > seg.sourceIn && t.start < seg.sourceOut) ?? [];
         for (const chunk of alignCaptions(src)) {
           const rel = Math.max(0, chunk.start - seg.sourceIn);
-          const start = cursor + rel;
-          const end = Math.min(cursor + (seg.sourceOut - seg.sourceIn), cursor + rel + (chunk.end - chunk.start));
+          const start = segStart + rel;
+          const end = Math.min(segStart + dur, segStart + rel + (chunk.end - chunk.start));
           if (end - start > ticks.fromSeconds(0.4)) captions.push({ text: chunk.text, start, end });
         }
-        cursor += seg.sourceOut - seg.sourceIn;
+        cursor = segStart + dur;
+        prevAssetId = seg.assetId;
+        prevDur = dur;
       }
       if (captions.length) notes.push(`${captions.length} captions from transcript`);
     }

@@ -34,6 +34,9 @@ export class PreviewPlayer {
   setProject(p: Project): void {
     // register any new assets
     for (const a of Object.values(p.assets)) this.pool.registerAsset(a);
+    // canvas format can change via project.set (agent reframe, template) —
+    // the compositor's fit math keys off W/H, keep it in sync
+    this.compositor.setFormat(p.settings.width, p.settings.height);
     this.project = p;
   }
 

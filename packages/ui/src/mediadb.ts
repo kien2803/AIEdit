@@ -8,8 +8,9 @@
  */
 
 const DB_NAME = "aiedit-media";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE = "media"; // key: assetId → { blob: Blob, peaks?: number[] }
+const SNAP_STORE = "snapshots"; // key: snapshotId → { label, at, project }
 
 interface MediaRecord {
   blob: Blob;
@@ -23,7 +24,11 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 function db(): Promise<IDBDatabase> {
   dbPromise ??= new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE);
+      if (!d.objectStoreNames.contains(SNAP_STORE)) d.createObjectStore(SNAP_STORE);
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -82,4 +87,37 @@ export async function deleteMedia(assetId: string): Promise<void> {
 export async function listMediaIds(): Promise<string[]> {
   const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys()).catch(() => [] as IDBValidKey[]);
   return keys.map(String);
+}
+
+export interface SnapshotRecord {
+  id: string;
+  label: string;
+  at: number;
+  /** serialized Project JSON — media rehydrated on restore via getMedia. */
+  project: import("@aiedit/core").Project;
+}
+
+function snapTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  return db().then(
+    (d) =>
+      new Promise<T>((resolve, reject) => {
+        const t = d.transaction(SNAP_STORE, mode);
+        const req = fn(t.objectStore(SNAP_STORE));
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      }),
+  );
+}
+
+export async function putSnapshot(rec: SnapshotRecord): Promise<void> {
+  await snapTx("readwrite", (s) => s.put(rec, rec.id));
+}
+
+export async function listSnapshots(): Promise<SnapshotRecord[]> {
+  const all = await snapTx<SnapshotRecord[]>("readonly", (s) => s.getAll() as IDBRequest<SnapshotRecord[]>).catch(() => [] as SnapshotRecord[]);
+  return all.sort((a, b) => b.at - a.at).slice(0, 8);
+}
+
+export async function deleteSnapshot(id: string): Promise<void> {
+  await snapTx("readwrite", (s) => s.delete(id)).catch(() => {});
 }

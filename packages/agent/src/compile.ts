@@ -20,6 +20,24 @@ export interface CompileResult {
   captionClipIds: string[];
 }
 
+/**
+ * Overlap ticks between two adjacent segments — shared by compile + the
+ * planner's caption cursor so both compute IDENTICAL timeline positions.
+ * Crossfade only happens on same-asset cuts (asset boundaries dip through
+ * black instead — no overlap).
+ */
+export function segmentOverlap(
+  prevAssetId: string | null,
+  assetId: string,
+  prevDur: number,
+  curDur: number,
+  transitionTicks: number,
+): number {
+  if (!transitionTicks || prevAssetId === null || prevAssetId !== assetId) return 0;
+  // same-asset cut → crossfade overlap; asset boundary → dip-black, no overlap
+  return Math.min(transitionTicks, Math.floor(prevDur / 2), Math.floor(curDur / 2));
+}
+
 export function planToOps(
   project: Project,
   plan: EditingPlan,
@@ -42,7 +60,10 @@ export function planToOps(
   const n = project.tracks.filter((t) => t.kind === "video").length;
   const vB = createTrack("video", `AI-V${n + 1}B`, idGen("track"));
   const vA = createTrack("video", `AI-V${n + 1}`, idGen("track"));
-  // draw order: tracks[0] is topmost → B goes first so its fade-in covers A's tail
+  // track.add appends at array end = BOTTOM of draw order (tracks[0] is
+  // topmost, drawn last). Emit reorders after all track.adds so the AI
+  // program renders ABOVE user tracks: captions topmost, then B (the
+  // crossfade top track), then A.
   ops.push({ type: "track.add", track: vB }, { type: "track.add", track: vA });
   const trackIds: string[] = [vB.id, vA.id];
   const useCrossfade = plan.transitionTicks > 0;
@@ -67,8 +88,8 @@ export function planToOps(
     // (top in-fade OR bottom-out-fade — visually identical dissolve).
     const prevDur = prevAdd ? prevAdd.clip.duration : 0;
     const curDur = sourceOut - seg.sourceIn;
-    const overlap = useCrossfade && !isFirst && !assetBoundary
-      ? Math.min(plan.transitionTicks, Math.floor(prevDur / 2), Math.floor(curDur / 2))
+    const overlap = useCrossfade && !isFirst
+      ? segmentOverlap(prevAssetId, asset.id, prevDur, curDur, plan.transitionTicks)
       : 0;
     const start = Math.max(0, cursor - overlap);
     const trackId = overlap
@@ -114,9 +135,11 @@ export function planToOps(
   }
 
   // captions → dedicated text track
+  let tTrackId: string | null = null;
   if (plan.captions.length) {
     const tTrack = createTrack("text", `AI-T${project.tracks.filter((t) => t.kind === "text").length + 1}`, idGen("track"));
     ops.push({ type: "track.add", track: tTrack });
+    tTrackId = tTrack.id;
     trackIds.push(tTrack.id);
     for (const cap of plan.captions) {
       if (cap.end <= cap.start || !cap.text.trim()) continue;
@@ -147,6 +170,13 @@ export function planToOps(
       warnings.push("music asset missing — audio plan skipped");
     }
   }
+
+  // lift the AI program above user tracks: captions topmost → B → A.
+  // (audio track order is irrelevant — audio has no draw pass)
+  const reorder: Op[] = [];
+  const aiTop = [...(tTrackId ? [tTrackId] : []), vB.id, vA.id];
+  aiTop.forEach((id, i) => reorder.push({ type: "track.reorder", trackId: id, index: i }));
+  ops.push(...reorder);
 
   return { ops, warnings, trackIds, clipIds, captionClipIds };
 }

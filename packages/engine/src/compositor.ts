@@ -131,6 +131,14 @@ export class Compositor {
   /** Backing canvas — exposed read-only for frame capture (e.g. vision review). */
   get element(): HTMLCanvasElement { return this.canvas; }
 
+  /** Project format changed (project.set) — keep W/H in sync or all fit math is wrong. */
+  setFormat(width: number, height: number): void {
+    if (width === this.W && height === this.H) return;
+    this.W = width;
+    this.H = height;
+    this.resizeCanvas();
+  }
+
   /** Begin rendering into the offscreen buffer. */
   beginScene(): void {
     const gl = this.gl;

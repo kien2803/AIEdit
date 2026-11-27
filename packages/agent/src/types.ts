@@ -52,7 +52,7 @@ export interface ReviewResult {
   ok: boolean;
   issues: ReviewIssue[];
   /** what was actually inspected — honesty requirement. */
-  inspected: { timeline: boolean; renderedFrames: number; audioEvents: boolean; visionFrames: number };
+  inspected: { timeline: boolean; renderedFrames: number; audioEvents: boolean; visionFrames: number; outputAudio: boolean };
 }
 
 export interface AgentRun {
@@ -158,5 +158,7 @@ export interface AgentContext {
   renderFrame?(t: TimeTicks): Promise<{ luma: number; dataUrl?: string } | null>;
   /** describe rendered frames via a vision provider — semantic review signal; absent when no provider configured. */
   describeFrames?(frames: { at: TimeTicks; luma: number; dataUrl: string }[], opts?: { prompt?: string }): Promise<{ summary: string; frameDescriptions: string[] }>;
+  /** Render the ACTUAL mixed output audio for [start,end) and measure it — not source analysis. Null when unavailable (headless, no decodable media). */
+  renderAudio?(start: TimeTicks, end: TimeTicks): Promise<{ peak: number; rms: number } | null>;
   newId(prefix: string): string;
 }

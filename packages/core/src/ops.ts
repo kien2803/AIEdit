@@ -22,6 +22,8 @@ export type Op =
   | { type: "track.add"; track: Track }
   | { type: "track.remove"; trackId: TrackId }
   | { type: "track.set"; trackId: TrackId; patch: Partial<Pick<Track, "name" | "muted" | "locked">> }
+  /** Move a track to a new index — index 0 is topmost in draw order. */
+  | { type: "track.reorder"; trackId: TrackId; index: number }
   | { type: "clip.add"; trackId: TrackId; clip: Clip }
   | { type: "clip.remove"; clipId: ClipId }
   /** Replace the whole clip object — generic escape hatch; also the universal inverse. */
@@ -192,6 +194,14 @@ function applyOne(d: Draft<Project>, op: Op): void {
     case "track.set": {
       const t = d.tracks.find((t) => t.id === op.trackId);
       if (t) Object.assign(t, op.patch);
+      break;
+    }
+    case "track.reorder": {
+      const i = d.tracks.findIndex((t) => t.id === op.trackId);
+      if (i < 0) throw new Error("track.reorder: unknown track");
+      const idx = Math.max(0, Math.min(d.tracks.length - 1, Math.round(op.index)));
+      const [t] = d.tracks.splice(i, 1);
+      d.tracks.splice(idx, 0, t!);
       break;
     }
     case "clip.add": {
@@ -425,6 +435,10 @@ function inverseOf(p: Project, op: Op): Op[] {
     }
     case "track.add":
       return [{ type: "track.remove", trackId: op.track.id }];
+    case "track.reorder": {
+      const i = p.tracks.findIndex((t) => t.id === op.trackId);
+      return i < 0 ? [] : [{ type: "track.reorder", trackId: op.trackId, index: i }];
+    }
     case "track.remove": {
       const t = findTrack(p, op.trackId);
       if (!t) return [];

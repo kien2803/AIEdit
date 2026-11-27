@@ -190,19 +190,23 @@ export class Orchestrator {
           : `${review.issues.filter((i) => i.severity === "error").length} errors, ${review.issues.filter((i) => i.severity === "warn").length} warnings`,
           review.issues);
 
-        if (review.ok || run.iterations >= this.limits.maxRevisions) {
-          if (!review.ok) this.emit(run, "note", `revision budget used — ${review.issues.length} issue(s) left for the user`);
+        // revision is driven by FIXABLE issues, not just errors — warnings
+        // (silence_kept, caption_overflow, underrun…) deserve auto-fixes too
+        const hasBudget = run.iterations < this.limits.maxRevisions;
+        const fix = review.issues.length && hasBudget
+          ? planRevision(plan, review.issues, ctx, aiTrackIds)
+          : [];
+
+        if (!fix.length) {
+          if (!review.ok) this.emit(run, "note", hasBudget
+            ? `no automatic revision for ${review.issues.length} issue(s) — finishing for manual polish`
+            : `revision budget used — ${review.issues.length} issue(s) left for the user`);
           return finish("completed");
         }
 
         // ---------- REVISING ----------
         this.setStatus(run, "revising");
         run.iterations++;
-        const fix = planRevision(plan, review.issues, ctx, aiTrackIds);
-        if (!fix.length) {
-          this.emit(run, "note", "no automatic revision for remaining issues — finishing for manual polish");
-          return finish("completed");
-        }
         const rc = validateOps(ctx.getProject(), fix);
         if (!rc.ok) {
           this.emit(run, "note", `revision ops invalid (${rc.issues[0]?.message}) — finishing`);
