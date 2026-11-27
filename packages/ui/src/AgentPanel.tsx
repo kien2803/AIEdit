@@ -26,8 +26,10 @@ export function AgentPanel(): React.ReactElement {
   const setAgentMode = useEditor((s) => s.setAgentMode);
   const runAgent = useEditor((s) => s.runAgent);
   const pauseAgent = useEditor((s) => s.pauseAgent);
-  const snapshot = useEditor((s) => s.agentSnapshot);
-  const restoreSnapshot = useEditor((s) => s.restoreAgentSnapshot);
+  const snapshots = useEditor((s) => s.snapshots);
+  const restoreSnapshot = useEditor((s) => s.restoreSnapshot);
+  const saveSnapshot = useEditor((s) => s.saveSnapshot);
+  const deleteSnapshot = useEditor((s) => s.deleteSnapshot);
   const resumeAgent = useEditor((s) => s.resumeAgent);
   const cancelAgent = useEditor((s) => s.cancelAgent);
   const llm = useEditor((s) => s.llm);
@@ -67,10 +69,23 @@ export function AgentPanel(): React.ReactElement {
         {running && <button onClick={pauseAgent}>Pause</button>}
         {paused && <button onClick={resumeAgent}>Resume</button>}
         {canCancel && <button onClick={cancelAgent}>Cancel</button>}
-        {snapshot && !busy && (
-          <button onClick={restoreSnapshot} title="Roll back all edits from the last agent run">↩ Pre-run</button>
+        {!busy && (
+          <button onClick={() => saveSnapshot("")} title="Save a named restore point">📸 Save</button>
         )}
       </div>
+      {snapshots.length > 0 && !busy && (
+        <details className="ag-block">
+          <summary>Versions — {snapshots.length}</summary>
+          {snapshots.map((s) => (
+            <div key={s.id} className="ag-seg">
+              <span className="ag-dim">{new Date(s.at).toLocaleTimeString()} </span>
+              {s.label}
+              <button onClick={() => restoreSnapshot(s.id)} title="Roll back to this point">↩</button>
+              <button onClick={() => deleteSnapshot(s.id)} title="Delete">×</button>
+            </div>
+          ))}
+        </details>
+      )}
       {!llm.apiKey && mode !== "manual" && (
         <div className="ag-note">No LLM key — using deterministic planner (configure key in ⚙ for LLM planning).</div>
       )}

@@ -17,7 +17,7 @@ import {
   type AssetAnalysis, type AnalysisCache,
 } from "@aiedit/media-analysis";
 import {
-  HeuristicPlanner, LLMPlanner, Orchestrator,
+  HeuristicPlanner, MultiRolePlanner, Orchestrator,
   type AgentContext, type AgentMode, type AgentRun, type ModelClient,
 } from "@aiedit/agent";
 
@@ -47,8 +47,8 @@ interface EditorState {
   agentMode: AgentMode | "manual";
   agentRun: AgentRun | null;
   agentBusy: boolean;
-  /** Project snapshot taken before the last agent run — restore point. */
-  agentSnapshot: Project | null;
+  /** Project snapshots — auto before agent runs + manual saves. Restore points. */
+  snapshots: { id: string; label: string; at: number; project: Project }[];
   /** Session-level events (proposal shown/accepted/rejected) → corpus. */
   sessionEvents: SessionEvent[];
   templates: Template[];
@@ -99,8 +99,11 @@ interface EditorState {
   pauseAgent(): void;
   resumeAgent(): void;
   cancelAgent(): void;
-  /** Roll the project back to the snapshot taken before the last agent run. */
-  restoreAgentSnapshot(): void;
+  /** Manually save a named restore point. */
+  saveSnapshot(label: string): void;
+  /** Roll the project back to a snapshot (pre-run or manual). */
+  restoreSnapshot(id: string): void;
+  deleteSnapshot(id: string): void;
   proposeSilenceCuts(clipId: ClipId): void;
   deleteTemplate(id: string): void;
   saveProject(): void;
@@ -224,7 +227,7 @@ export const useEditor = create<EditorState>((set, get) => {
     proposals: [],
     agentMode: "manual" as const,
     agentRun: null,
-    agentSnapshot: null,
+    snapshots: [],
     agentBusy: false,
     sessionEvents: [],
     llm: loadLLM(),
@@ -629,7 +632,13 @@ export const useEditor = create<EditorState>((set, get) => {
     runAgent: async (goal) => {
       if (agentOrch || !goal.trim()) return;
       // snapshot before autonomous editing — user can roll back the whole run
-      set({ agentBusy: true, agentSnapshot: JSON.parse(JSON.stringify(get().project)) as Project });
+      set({
+        agentBusy: true,
+        snapshots: [
+          { id: newId("snap"), label: `Before agent: ${goal.slice(0, 40)}`, at: Date.now(), project: JSON.parse(JSON.stringify(get().project)) as Project },
+          ...get().snapshots,
+        ].slice(0, 8),
+      });
       const agentCtx: AgentContext = {
         getProject: () => get().project,
         getAnalysis: (assetId) => get().analysis[assetId] ?? null,
@@ -659,7 +668,7 @@ export const useEditor = create<EditorState>((set, get) => {
       }
       const cfg = get().llm;
       const planner = cfg.apiKey
-        ? new LLMPlanner(modelClientFor(cfg))
+        ? new MultiRolePlanner(modelClientFor(cfg))
         : new HeuristicPlanner();
       const uiMode = get().agentMode;
       const mode: AgentMode = uiMode === "manual" ? "autopilot" : uiMode;
@@ -679,16 +688,28 @@ export const useEditor = create<EditorState>((set, get) => {
     resumeAgent: () => agentOrch?.resume(),
     cancelAgent: () => agentOrch?.cancel(),
 
-    restoreAgentSnapshot: () => {
-      const snap = get().agentSnapshot;
+    saveSnapshot: (label) => {
+      set({
+        snapshots: [
+          { id: newId("snap"), label: label || `Snapshot ${new Date().toLocaleTimeString()}`, at: Date.now(), project: JSON.parse(JSON.stringify(get().project)) as Project },
+          ...get().snapshots,
+        ].slice(0, 8),
+      });
+    },
+
+    restoreSnapshot: (id) => {
+      const snap = get().snapshots.find((s) => s.id === id);
       if (!snap || agentOrch) return; // never clobber a running agent
       // rehydrate media: snapshot sourceUrls may be revoked blob URLs —
       // hydrateMedia re-resolves them from IndexedDB into a fresh clone
-      const revived = JSON.parse(JSON.stringify(snap)) as Project;
+      const revived = JSON.parse(JSON.stringify(snap.project)) as Project;
       void hydrateMedia(revived, set).then((missing) => {
         swapProject(revived, missing);
-        set({ agentSnapshot: null });
       });
+    },
+
+    deleteSnapshot: (id) => {
+      set({ snapshots: get().snapshots.filter((s) => s.id !== id) });
     },
 
     /** Rule-based proposal: cut silent ranges + ripple, presented for review. */

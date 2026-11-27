@@ -424,4 +424,54 @@ describe("Orchestrator end-to-end", () => {
     // timeline only contains what the PLAN produced (1 clip), not the tool's
     expect(dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V") && t.clips.length)!.clips.length).toBe(1);
   });
+
+  it("multi-role planner: analyst phase uses tools, editor phase consumes the brief", async () => {
+    const { MultiRolePlanner } = await import("../src/roles.js");
+    const p = projectWithAssets();
+    const { ctx } = makeCtx(p, { v1: analysis("v1"), v2: analysis("v2") });
+    const seen: string[] = [];
+    let turn = 0;
+    const model = {
+      chat: async (msgs: { role: string; content: string }[]) => {
+        turn++;
+        seen.push(msgs[0]!.content.slice(0, 40));
+        if (turn === 1) return JSON.stringify({ tool_call: { name: "search_media_moments", args: { minDurSec: 2 } } });
+        if (turn === 2) return JSON.stringify({
+          highlights: [{ assetId: "v1", sourceIn: 2 * S, sourceOut: 7 * S, note: "onset-dense" }],
+          notes: ["hook early"],
+        });
+        // editor phase — system prompt must be the STORY EDITOR one
+        expect(msgs[0]!.content).toContain("STORY EDITOR");
+        return JSON.stringify({
+          rationale: "uses analyst highlights",
+          segments: [{ purpose: "hook", assetId: "v1", sourceIn: 2 * S, sourceOut: 7 * S }],
+          captions: [], transitionTicks: 0,
+        });
+      },
+    };
+    const plan = await new MultiRolePlanner(model).plan(ctx, "make a 6s video", async (n, a) => ({ ok: true, summary: `ran ${n}`, data: { a } }));
+    expect(plan.segments.length).toBe(1);
+    expect(plan.segments[0]!.purpose).toBe("hook");
+    expect(turn).toBe(3);
+  });
+
+  it("multi-role planner: editor still works when analyst fails", async () => {
+    const { MultiRolePlanner } = await import("../src/roles.js");
+    const p = projectWithAssets();
+    const { ctx } = makeCtx(p, { v1: analysis("v1") });
+    let turn = 0;
+    const model = {
+      chat: async () => {
+        turn++;
+        if (turn <= 5) return "garbage-not-json"; // analyst exhausts its turns
+        return JSON.stringify({
+          rationale: "fallback",
+          segments: [{ purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 4 * S }],
+          captions: [], transitionTicks: 0,
+        });
+      },
+    };
+    const plan = await new MultiRolePlanner(model).plan(ctx, "make a 5s video");
+    expect(plan.segments.length).toBe(1);
+  });
 });

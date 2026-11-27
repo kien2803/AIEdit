@@ -222,7 +222,7 @@ export interface ModelClient {
   chat(messages: { role: "system" | "user" | "assistant"; content: string }[]): Promise<string>;
 }
 
-const PLAN_SCHEMA = `Reply with JSON only:
+export const PLAN_SCHEMA = `Reply with JSON only:
 {"rationale":"<why these moments, ≤200 chars>","segments":[{"purpose":"hook"|"main"|"support"|"b_roll"|"closer","assetId":"<existing asset id>","sourceIn":<int ticks>,"sourceOut":<int ticks>,"note":"<why>"}],"captions":[{"text":"...","start":<int ticks>,"end":<int ticks>}],"audio":{"musicAssetId":"<audio asset id or omit>","musicGain":0.25},"transitionTicks":<int ticks>}
 Rules: 90000 ticks = 1s. sourceIn/sourceOut are SOURCE positions inside the asset (0 ≤ in < out ≤ asset duration). Total segment duration should ≈ the requested length. Only use assetIds from the provided list.`;
 
@@ -293,7 +293,7 @@ export class LLMPlanner implements EditPlanner {
   }
 }
 
-function coercePlan(raw: Record<string, unknown>, goal: string, g: ParsedGoal, p: Project): EditingPlan {
+export function coercePlan(raw: Record<string, unknown>, goal: string, g: ParsedGoal, p: Project): EditingPlan {
   const segments = Array.isArray(raw["segments"]) ? (raw["segments"] as Record<string, unknown>[]).map((s) => ({
     purpose: (["hook", "main", "support", "b_roll", "closer"].includes(String(s["purpose"])) ? s["purpose"] : "main") as PlanSegment["purpose"],
     assetId: String(s["assetId"] ?? ""),
