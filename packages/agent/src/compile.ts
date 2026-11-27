@@ -36,49 +36,81 @@ export function planToOps(
     ops.push({ type: "project.set", patch: { width, height } });
   }
 
-  // dedicated AI video track — always fresh, never touches user tracks
-  const vTrack = createTrack("video", `AI-V${project.tracks.filter((t) => t.kind === "video").length + 1}`, idGen("track"));
-  ops.push({ type: "track.add", track: vTrack });
-  const trackIds: string[] = [vTrack.id];
+  // dedicated AI video tracks — never touches user tracks.
+  // A/B-roll: two alternating video tracks so adjacent segments can OVERLAP
+  // → real crossfades (top track fades in over the bottom's tail).
+  const n = project.tracks.filter((t) => t.kind === "video").length;
+  const vB = createTrack("video", `AI-V${n + 1}B`, idGen("track"));
+  const vA = createTrack("video", `AI-V${n + 1}`, idGen("track"));
+  // draw order: tracks[0] is topmost → B goes first so its fade-in covers A's tail
+  ops.push({ type: "track.add", track: vB }, { type: "track.add", track: vA });
+  const trackIds: string[] = [vB.id, vA.id];
+  const useCrossfade = plan.transitionTicks > 0;
 
   const canvasAspect = width / height;
   let cursor: TimeTicks = 0;
   let prevAssetId: string | null = null;
+  let prevTrackId = vA.id;
+  const videoAdds: Extract<Op, { type: "clip.add" }>[] = [];
   for (const [i, seg] of plan.segments.entries()) {
     const asset = project.assets[seg.assetId];
     if (!asset) { warnings.push(`segment ${i}: missing asset ${seg.assetId} — skipped`); continue; }
     const dur = asset.durationTicks;
     const sourceOut = dur !== undefined ? Math.min(seg.sourceOut, dur) : seg.sourceOut;
     if (sourceOut - seg.sourceIn <= 0) { warnings.push(`segment ${i}: empty range — skipped`); continue; }
-    const clip = makeVideoClip({ id: idGen("clip"), assetId: asset.id, start: cursor, sourceIn: seg.sourceIn, sourceOut });
-    // aspect adaptation: cover-fit (crop) when source aspect clearly differs from canvas
+
+    const isFirst = clipIds.length === 0;
+    const assetBoundary = prevAssetId !== null && prevAssetId !== asset.id;
+    const prevAdd = videoAdds.at(-1);
+    // crossfade = incoming overlaps prev tail on the OTHER track.
+    // symmetric: whichever clip sits on TOP during overlap carries the fade
+    // (top in-fade OR bottom-out-fade — visually identical dissolve).
+    const prevDur = prevAdd ? prevAdd.clip.duration : 0;
+    const curDur = sourceOut - seg.sourceIn;
+    const overlap = useCrossfade && !isFirst && !assetBoundary
+      ? Math.min(plan.transitionTicks, Math.floor(prevDur / 2), Math.floor(curDur / 2))
+      : 0;
+    const start = Math.max(0, cursor - overlap);
+    const trackId = overlap
+      ? (prevTrackId === vA.id ? vB.id : vA.id)   // alternate → real crossfade
+      : prevTrackId;                              // sequential stays on prev's track
+    const clip = makeVideoClip({ id: idGen("clip"), assetId: asset.id, start, sourceIn: seg.sourceIn, sourceOut });
+
     if (asset.width && asset.height) {
       const srcAspect = asset.width / asset.height;
       if (Math.abs(srcAspect - canvasAspect) / canvasAspect > 0.15) clip.fit = "cover";
     }
-    // transitions: fade in on the first clip + fade out on the last;
-    // dip-black ONLY across asset boundaries — same-asset cuts stay hard
-    const isFirst = clipIds.length === 0;
-    const assetBoundary = prevAssetId !== null && prevAssetId !== asset.id;
     if (plan.transitionTicks > 0) {
-      clip.transitions = {
-        ...(isFirst || assetBoundary ? { in: { type: (isFirst ? "fade" : "dip-black") as "fade" | "dip-black", duration: plan.transitionTicks } } : {}),
-      };
+      if (isFirst) {
+        clip.transitions = { in: { type: "fade" as const, duration: plan.transitionTicks } };
+        clip.fadeIn = plan.transitionTicks;
+      } else if (assetBoundary) {
+        clip.transitions = { in: { type: "dip-black" as const, duration: plan.transitionTicks } };
+      } else if (overlap && prevAdd?.clip.kind === "video") {
+        if (trackId === vB.id) {
+          // incoming on TOP → it carries the in-fade (dissolve over prev's tail)
+          clip.transitions = { in: { type: "fade" as const, duration: overlap } };
+          clip.fadeIn = overlap;
+        } else {
+          // incoming on BOTTOM → outgoing top clip fades out instead
+          prevAdd.clip.transitions = { ...prevAdd.clip.transitions, out: { type: "fade", duration: overlap } };
+          prevAdd.clip.fadeOut = overlap;
+        }
+      }
     }
+
     clipIds.push(clip.id);
-    ops.push({ type: "clip.add", trackId: vTrack.id, clip });
-    cursor += clip.duration;
+    videoAdds.push({ type: "clip.add", trackId, clip });
+    ops.push(videoAdds[videoAdds.length - 1]!);
+    cursor = start + clip.duration;
+    prevTrackId = trackId;
     prevAssetId = asset.id;
   }
-  // program fade-out on the last clip — set on the previous clip.add op (same batch)
-  if (clipIds.length && plan.transitionTicks > 0) {
-    const lastAdd = ops.filter((o): o is Extract<Op, { type: "clip.add" }> => o.type === "clip.add").at(-1);
-    if (lastAdd && lastAdd.clip.kind === "video") {
-      lastAdd.clip.transitions = {
-        ...lastAdd.clip.transitions,
-        out: { type: "fade", duration: plan.transitionTicks },
-      };
-    }
+  // program fade-out on the last video clip — patch the previous clip.add in-batch
+  const lastVideo = videoAdds.at(-1);
+  if (lastVideo && lastVideo.clip.kind === "video" && plan.transitionTicks > 0) {
+    lastVideo.clip.transitions = { ...lastVideo.clip.transitions, out: { type: "fade", duration: plan.transitionTicks } };
+    lastVideo.clip.fadeOut = plan.transitionTicks;
   }
 
   // captions → dedicated text track

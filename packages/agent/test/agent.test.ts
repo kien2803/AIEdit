@@ -143,26 +143,53 @@ describe("validatePlan + planToOps", () => {
     expect(validatePlan(p, plan())).toBeNull();
   });
 
-  it("compiles to a valid op batch that builds an AI-V track", () => {
+  it("compiles to a valid op batch that builds AI tracks", () => {
     const p = projectWithAssets();
-    const { ops, clipIds, captionClipIds } = planToOps(p, plan());
+    const { ops, clipIds, captionClipIds, trackIds } = planToOps(p, plan());
     expect(validateOps(p, ops).ok).toBe(true);
-    expect(ops.filter((o) => o.type === "track.add").length).toBe(2); // video + text
+    expect(ops.filter((o) => o.type === "track.add").length).toBe(3); // A/B video + text
+    expect(trackIds.length).toBe(3);
     expect(clipIds.length).toBe(2);
     expect(captionClipIds.length).toBe(1);
     expect(ops.some((o) => o.type === "project.set")).toBe(true); // 1080x1920 ≠ default
     const d = new Dispatcher(p);
     d.dispatch(ops, "test");
-    const vTrack = d.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
-    expect(vTrack.clips.length).toBe(2);
-    // first clip fades in; asset boundary v1→v2 gets dip-black; last fades out
-    expect(vTrack.clips[0]!.transitions?.in?.type).toBe("fade");
-    expect(vTrack.clips[1]!.transitions?.in?.type).toBe("dip-black");
-    expect(vTrack.clips[1]!.transitions?.out?.type).toBe("fade");
-    expect(vTrack.clips[0]!.transitions?.out).toBeUndefined(); // no double dip at cuts
-    // text captions land on their own track
-    const tTrack = d.project.tracks.find((t) => t.name.startsWith("AI-T"))!;
+    const vClips = d.project.tracks.filter((t) => trackIds.includes(t.id) && t.kind === "video").flatMap((t) => t.clips).sort((a, b) => a.start - b.start);
+    expect(vClips.length).toBe(2);
+    // first fades in; asset boundary v1→v2 gets dip-black; last fades out
+    expect(vClips[0]!.transitions?.in?.type).toBe("fade");
+    expect(vClips[1]!.transitions?.in?.type).toBe("dip-black");
+    expect(vClips[1]!.transitions?.out?.type).toBe("fade");
+    const tTrack = d.project.tracks.find((t) => trackIds.includes(t.id) && t.kind === "text")!;
     expect(tTrack.clips[0]!.kind).toBe("text");
+  });
+
+  it("same-asset boundaries crossfade via A/B-track overlap", () => {
+    const p = projectWithAssets();
+    const { ops, trackIds } = planToOps(p, plan({
+      segments: [
+        { purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 4 * S },
+        { purpose: "main", assetId: "v1", sourceIn: 5 * S, sourceOut: 9 * S }, // SAME asset → crossfade
+        { purpose: "main", assetId: "v2", sourceIn: 0, sourceOut: 4 * S },     // boundary → dip-black
+      ],
+      transitionTicks: 0.5 * S,
+    }));
+    const d = new Dispatcher(p);
+    d.dispatch(ops, "t");
+    const vTracks = d.project.tracks.filter((t) => trackIds.includes(t.id) && t.kind === "video");
+    expect(vTracks.length).toBe(2);
+    const all = vTracks.flatMap((t) => t.clips).sort((a, b) => a.start - b.start);
+    // c2 overlaps c1's tail on the OTHER track (crossfade), c3 sequential (dip-black)
+    const t1 = vTracks.find((t) => t.clips.includes(all[0]!))!;
+    const t2 = vTracks.find((t) => t.clips.includes(all[1]!))!;
+    expect(t1.id).not.toBe(t2.id);
+    expect(all[1]!.start).toBe(all[0]!.start + all[0]!.duration - 0.5 * S); // overlapped by transition
+    const topOf = (c: typeof all[0]) => vTracks[0]!.clips.includes(c); // vTracks[0] = B = topmost
+    const fader = topOf(all[1]!) ? all[1]!.transitions?.in : all[0]!.transitions?.out;
+    expect(fader?.type).toBe("fade");
+    const t3 = vTracks.find((t) => t.clips.includes(all[2]!))!;
+    expect(t3.id).toBe(t2.id); // dip-black stays sequential on prev's track
+    expect(all[2]!.transitions?.in?.type).toBe("dip-black");
   });
 
   it("places music bed on audio track with ducking", () => {
@@ -181,10 +208,10 @@ describe("validatePlan + planToOps", () => {
     const p = projectWithAssets();
     p.assets["v1"]!.width = 1920;
     p.assets["v1"]!.height = 1080; // 16:9 into 9:16 canvas
-    const { ops } = planToOps(p, plan());
+    const { ops, trackIds } = planToOps(p, plan());
     const d = new Dispatcher(p);
     d.dispatch(ops, "t");
-    const c = d.project.tracks.find((t) => t.name.startsWith("AI-V"))!.clips[0]!;
+    const c = d.project.tracks.filter((t) => trackIds.includes(t.id) && t.kind === "video").flatMap((t) => t.clips)[0]!;
     expect(c.kind === "video" && c.fit).toBe("cover");
   });
 });
@@ -199,7 +226,7 @@ describe("planRevision", () => {
       captions: [], audio: {}, transitionTicks: 0, rationale: "r",
     });
     ctx.applyOps(ops, "t", "autopilot" as AgentMode);
-    const track = ctx.getProject().tracks.find((t) => trackIds.includes(t.id) && t.kind === "video")!;
+    const track = ctx.getProject().tracks.find((t) => trackIds.includes(t.id) && t.kind === "video" && t.clips.length)!;
     const clip = track.clips[0]!;
     const fix = planRevision(
       { format: { durationTicks: 4 * S } },
@@ -208,7 +235,7 @@ describe("planRevision", () => {
     );
     expect(fix.map((o) => o.type)).toEqual(["clip.split", "clip.trim", "clip.move"]);
     ctx.applyOps(fix, "rev", "autopilot" as AgentMode);
-    const tr2 = ctx.getProject().tracks.find((t) => trackIds.includes(t.id) && t.kind === "video")!;
+    const tr2 = ctx.getProject().tracks.find((t) => trackIds.includes(t.id) && t.kind === "video" && t.clips.length)!;
     const sorted = [...tr2.clips].sort((a, b) => a.start - b.start);
     expect(sorted.length).toBe(2);
     // contiguous — no gap left by the excision
@@ -231,8 +258,8 @@ describe("reviewEdit", () => {
       captions: [], audio: {}, transitionTicks: 0, rationale: "r",
     });
     ctx.applyOps(ops, "t", "autopilot" as AgentMode);
-    const aiTrack = ctx.getProject().tracks.find((t) => t.name.startsWith("AI-V"))!;
-    const r = await reviewEdit(ctx, { format: { durationTicks: 30 * S } } as EditingPlan, [aiTrack.id]);
+    const aiTrack = ctx.getProject().tracks.find((t) => t.name.startsWith("AI-V") && t.clips.length)!;
+    const r = await reviewEdit(ctx, { format: { durationTicks: 30 * S }, audio: {} } as EditingPlan, [aiTrack.id]);
     expect(r.issues.some((i) => i.kind === "silence_kept")).toBe(true);
     expect(r.issues.some((i) => i.kind === "underrun")).toBe(true);
     expect(r.inspected.renderedFrames).toBe(0); // headless — honestly reports zero
@@ -273,7 +300,7 @@ describe("Orchestrator end-to-end", () => {
     const { orch, dispatcher } = setup();
     const run = await orch.start("make a 8s video", "autopilot");
     expect(run.status).toBe("completed");
-    const vTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
+    const vTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V") && t.clips.length)!;
     expect(vTrack.clips.length).toBeGreaterThanOrEqual(1);
     // every batch went through the dispatcher → undoable, logged
     expect(dispatcher.log.some((b) => b.label.startsWith("agent:"))).toBe(true);
@@ -345,7 +372,7 @@ describe("Orchestrator end-to-end", () => {
     expect(run.status).toBe("completed");
     // the mid-planning tool call was executed + recorded by the orchestrator
     expect(run.toolCalls.some((t) => t.tool === "get_timeline_summary" && t.ok)).toBe(true);
-    const vTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
+    const vTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V") && t.clips.length)!;
     expect(vTrack.clips.length).toBe(1);
   });
 
@@ -372,6 +399,6 @@ describe("Orchestrator end-to-end", () => {
     expect(blocked?.ok).toBe(false);
     expect(blocked?.resultSummary).toMatch(/not allowed/i);
     // timeline only contains what the PLAN produced (1 clip), not the tool's
-    expect(dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V"))!.clips.length).toBe(1);
+    expect(dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V") && t.clips.length)!.clips.length).toBe(1);
   });
 });

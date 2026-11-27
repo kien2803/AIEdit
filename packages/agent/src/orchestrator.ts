@@ -233,9 +233,11 @@ export function planRevision(
 ): Op[] {
   const p = ctx.getProject();
   const ops: Op[] = [];
-  const aiTrack = p.tracks.find((t) => aiTrackIds.includes(t.id) && t.kind === "video");
-  if (!aiTrack) return ops;
-  const clips = [...aiTrack.clips].sort((a, b) => a.start - b.start);
+  const clips = p.tracks
+    .filter((t) => aiTrackIds.includes(t.id) && t.kind === "video")
+    .flatMap((t) => t.clips)
+    .sort((a, b) => a.start - b.start);
+  if (!clips.length) return ops;
 
   for (const issue of issues) {
     const fixable = new Set(["gap", "overrun", "silence_kept", "caption_overflow"]);

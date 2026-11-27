@@ -857,6 +857,9 @@ export const useEditor = create<EditorState>((set, get) => {
   };
 });
 
+// Debug/e2e handle — lets headless tests and devtools inspect state.
+(globalThis as Record<string, unknown>).__editor = useEditor;
+
 async function probeMedia(url: string, file: File): Promise<{
   kind: MediaAsset["kind"];
   durationTicks?: TimeTicks;

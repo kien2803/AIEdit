@@ -95,13 +95,28 @@ export class PreviewPlayer {
    * Render t, wait for media to settle, then measure the composited frame.
    * Used by the agent review loop — pauses playback and seeks the preview.
    */
-  async sampleFrame(t: TimeTicks): Promise<{ luma: number }> {
+  async sampleFrame(t: TimeTicks): Promise<{ luma: number } | null> {
     this.pause();
     this.clock.seek(t);
     this.renderAt(t);
     await this.waitForMediaReady(1500);
+    // A still-seeking video decodes to a black texture — that is not an
+    // inspected frame. Wait once more, then report it as uninspected.
+    if (!this.mediaSettled()) {
+      await this.waitForMediaReady(2500);
+      if (!this.mediaSettled()) return null;
+    }
     this.renderAt(t);
     return { luma: this.compositor.sampleLuma() };
+  }
+
+  /** Every live video element has finished seeking and holds a decoded frame. */
+  private mediaSettled(): boolean {
+    return this.pool.allHandles().every((h) => {
+      const el = h.el;
+      if (!el || el instanceof HTMLImageElement) return true;
+      return !el.seeking && el.readyState >= 2;
+    });
   }
 
   /** Render an arbitrary time — the API a headless AI harness would use. */
