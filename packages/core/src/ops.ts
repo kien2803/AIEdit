@@ -75,6 +75,7 @@ export interface ClipPatch {
   /** Replace transform with a static value (keyframe editing comes later). */
   transform?: Clip["transform"];
   transitions?: Clip["transitions"];
+  fit?: VideoClip["fit"];
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -330,6 +331,7 @@ function applyOne(d: Draft<Project>, op: Op): void {
         if (p.gain !== undefined) c.gain = p.gain;
         if (p.fadeIn !== undefined) c.fadeIn = p.fadeIn;
         if (p.fadeOut !== undefined) c.fadeOut = p.fadeOut;
+        if (c.kind === "video" && p.fit !== undefined) c.fit = p.fit;
       }
       if (c.kind === "audio" && p.pan !== undefined) c.pan = p.pan;
       if (c.kind === "text") {

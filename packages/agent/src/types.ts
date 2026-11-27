@@ -40,7 +40,8 @@ export interface ToolCallRecord {
 export interface ReviewIssue {
   kind:
     | "black_frame" | "gap" | "overrun" | "underrun" | "abrupt_cut"
-    | "caption_overflow" | "audio_gap" | "silence_kept" | "no_audio" | "format";
+    | "caption_overflow" | "caption_timing" | "audio_gap" | "silence_kept"
+    | "no_audio" | "music_missing" | "audio_loud" | "pacing" | "format";
   severity: "warn" | "error";
   message: string;
   at?: TimeTicks;

@@ -235,8 +235,9 @@ export class Compositor {
     gl.uniform1f(this.u("uGrayscale"), fx.grayscale);
     gl.uniform1f(this.u("uVignette"), fx.vignette);
 
-    // contain-fit into project frame
-    const fit = Math.min(this.W / srcW, this.H / srcH);
+    // contain-fit (letterbox) or cover-fit (crop overflow) into project frame
+    const cover = "fit" in clip && clip.fit === "cover";
+    const fit = cover ? Math.max(this.W / srcW, this.H / srcH) : Math.min(this.W / srcW, this.H / srcH);
     const w = srcW * fit * tr.scaleX;
     const h = srcH * fit * tr.scaleY;
     // model: scale to NDC, rotate, translate (project px -> NDC)

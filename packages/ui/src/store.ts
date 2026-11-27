@@ -13,6 +13,7 @@ import { captureTemplate, deserializeTemplate, instantiateTemplate, serializeTem
 import { deleteMedia, getMedia, getPeaks, getThumb, listMediaIds, putMedia, putPeaks, putThumb } from "./mediadb.js";
 import {
   analyzeAsset as runAnalysisPipeline, IdbAnalysisCache, OpenAITranscription, OpenAIVision,
+  ANALYSIS_SCHEMA_VERSION,
   type AssetAnalysis, type AnalysisCache,
 } from "@aiedit/media-analysis";
 import {
@@ -171,10 +172,15 @@ export const useEditor = create<EditorState>((set, get) => {
       }
     }
     setFn({ peaks, thumbs });
-    // restore cached analyses alongside media
+    // restore cached analyses alongside media — skip stale-schema entries
     void Promise.all(Object.keys(p.assets).map(async (id) => {
       const a = await analysisCache.get(id);
-      if (a) setFn({ analysis: { ...get().analysis, [id]: a } });
+      if (!a) return;
+      if (a.schemaVersion !== ANALYSIS_SCHEMA_VERSION) {
+        void analysisCache.delete(id).catch(() => {});
+        return;
+      }
+      setFn({ analysis: { ...get().analysis, [id]: a } });
     }));
     return missing;
   };
@@ -359,6 +365,7 @@ export const useEditor = create<EditorState>((set, get) => {
       }
       s.dispatch([{ type: "asset.remove", assetId }], "remove asset");
       void deleteMedia(assetId).catch(() => {});
+      void analysisCache.delete(assetId).catch(() => {});
       const peaks = { ...get().peaks };
       const thumbs = { ...get().thumbs };
       delete peaks[assetId];

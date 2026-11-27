@@ -35,8 +35,22 @@ export function histDistance(a: number[], b: number[]): number {
   return d / 2;
 }
 
+/**
+ * Adaptive threshold: cut distance = mean + k·σ over consecutive-frame
+ * distances, clamped — a static vlog needs a lower bar than an action reel.
+ * Explicit `opts.threshold` still wins.
+ */
+export function adaptiveThreshold(stats: FrameStat[], k = 2.5): number {
+  if (stats.length < 3) return 0.25;
+  const ds: number[] = [];
+  for (let i = 1; i < stats.length; i++) ds.push(histDistance(stats[i - 1]!.hist, stats[i]!.hist));
+  const mean = ds.reduce((a, b) => a + b, 0) / ds.length;
+  const sd = Math.sqrt(ds.reduce((a, b) => a + (b - mean) ** 2, 0) / ds.length);
+  return Math.min(0.5, Math.max(0.12, mean + k * sd));
+}
+
 export function detectSceneBoundaries(stats: FrameStat[], opts: SceneDetectOpts = {}): SceneBoundary[] {
-  const threshold = opts.threshold ?? 0.25;
+  const threshold = opts.threshold ?? adaptiveThreshold(stats);
   const minGap = opts.minSceneTicks ?? 90_000; // ≥1s between cuts
   const lumaJump = opts.lumaJump ?? 0.45;
 
@@ -67,13 +81,28 @@ export function boundariesToSegments(
     const start = cuts[i]!;
     const end = cuts[i + 1]!;
     if (end - start <= 0) continue;
-    // representative frame = sample closest to segment middle
-    const mid = start + (end - start) / 2;
+    // representative frame = sample inside the segment whose histogram is
+    // closest to the segment mean — not just "nearest the middle"; near-black
+    // frames are skipped (a black frame can't represent a scene).
+    const inside = stats
+      .map((s, i) => ({ s, i }))
+      .filter(({ s }) => s.at >= start && s.at < end && s.luma >= 0.02);
     let keyframeIndex: number | undefined;
-    let best = Infinity;
-    for (let f = 0; f < stats.length; f++) {
-      const d = Math.abs(stats[f]!.at - mid);
-      if (d < best) { best = d; keyframeIndex = f; }
+    if (inside.length) {
+      const meanHist = new Array<number>(inside[0]!.s.hist.length).fill(0);
+      for (const { s } of inside) for (let b = 0; b < meanHist.length; b++) meanHist[b]! += s.hist[b]! / inside.length;
+      let best = Infinity;
+      for (const { s, i } of inside) {
+        const d = histDistance(s.hist, meanHist);
+        if (d < best) { best = d; keyframeIndex = i; }
+      }
+    } else {
+      const mid = start + (end - start) / 2;
+      let best = Infinity;
+      for (let f = 0; f < stats.length; f++) {
+        const d = Math.abs(stats[f]!.at - mid);
+        if (d < best) { best = d; keyframeIndex = f; }
+      }
     }
     segments.push({
       start, end,

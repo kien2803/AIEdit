@@ -1,10 +1,10 @@
 import {
-  createTrack, findClip, makeAudioClip, makeTextClip, makeVideoClip,
+  clampTrimDelta, createTrack, findClip, makeAudioClip, makeTextClip, makeVideoClip,
   resolvePlacement, timelineEnd, ticks, validateOps,
   type AssetId, type Op, type Project, type TimeTicks, type Track,
 } from "@aiedit/core";
 import { makeEffect } from "@aiedit/engine";
-import { loudnessStats } from "@aiedit/media-analysis";
+import { loudnessStats, textMatchScore } from "@aiedit/media-analysis";
 import type { AgentContext, AgentMode, ArgSchema, ToolDef, ToolResult } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -206,7 +206,7 @@ export function buildToolRegistry(): Map<string, ToolDef> {
       const q = (a["query"] as string | undefined)?.toLowerCase();
       const minDur = ticks.fromSeconds((a["minDurSec"] as number | undefined) ?? 1.5);
       const limit = (a["limit"] as number | undefined) ?? 8;
-      const out: { assetId: AssetId; sourceIn: TimeTicks; sourceOut: TimeTicks; why: string; score: number }[] = [];
+      const out: { assetId: AssetId; sourceIn: TimeTicks; sourceOut: TimeTicks; why: string; score: number; source: string }[] = [];
       for (const asset of Object.values(ctx.getProject().assets)) {
         if (a["assetId"] && asset.id !== a["assetId"]) continue;
         if (asset.kind !== "video" && asset.kind !== "audio") continue;
@@ -222,16 +222,25 @@ export function buildToolRegistry(): Map<string, ToolDef> {
             if (s.end > in_ && s.end <= out_) in_ = Math.max(in_, s.end);
           }
           if (out_ - in_ < minDur) continue;
-          // score: louder segments rank higher; text query boosts matches
+          // score: non-silent baseline + tokenized semantic match (multi-word
+          // queries score by coverage, not substring luck)
           const meanLevel = 1 - (silences.some((s) => s.start <= in_ && s.end >= out_) ? 0.5 : 0);
           let why = `non-silent ${(ticks.toSeconds(out_ - in_)).toFixed(1)}s`;
           let score = 0.5 * meanLevel;
-          const hits = an.transcript.filter((t) => q && t.text.toLowerCase().includes(q) && t.end > in_ && t.start < out_);
-          const descHit = q && (w as { description?: string }).description?.toLowerCase().includes(q);
-          if (hits.length) { score += 0.5; why += ` — transcript match "${q}"`; }
-          else if (descHit) { score += 0.4; why += ` — scene match "${q}"`; }
-          else if (q) { score -= 0.3; }
-          out.push({ assetId: asset.id, sourceIn: in_, sourceOut: out_, why, score: +score.toFixed(2) });
+          let source: "transcript" | "scene" | "audio" = "audio";
+          if (q) {
+            const tScore = Math.max(
+              0,
+              ...an.transcript
+                .filter((t) => t.end > in_ && t.start < out_)
+                .map((t) => textMatchScore(q, t.text)),
+            );
+            const dScore = textMatchScore(q, (w as { description?: string }).description ?? "");
+            if (tScore > 0) { score += 0.6 * tScore; source = "transcript"; why += ` — transcript match ${(tScore * 100) | 0}%`; }
+            else if (dScore > 0) { score += 0.45 * dScore; source = "scene"; why += ` — scene match ${(dScore * 100) | 0}%`; }
+            else { score -= 0.3; }
+          }
+          out.push({ assetId: asset.id, sourceIn: in_, sourceOut: out_, why, score: +score.toFixed(2), source });
         }
       }
       out.sort((x, y) => y.score - x.score);
@@ -302,8 +311,21 @@ export function buildToolRegistry(): Map<string, ToolDef> {
     description: "Trim a clip edge by delta ticks (in = later start, out = extend/shrink end).",
     permission: "edit",
     args: { clipId: REQ("string"), edge: REQ("string", { enum: ["in", "out"] }), delta: REQ("integer") },
-    run: async (ctx, a, mode) =>
-      editOps(ctx, mode, [{ type: "clip.trim", clipId: a["clipId"] as string, edge: a["edge"] as "in" | "out", delta: a["delta"] as TimeTicks }], "trim clip"),
+    run: async (ctx, a, mode) => {
+      const loc = clipLoc(ctx, a["clipId"] as string);
+      if (!loc) return fail(`unknown clip ${a["clipId"]}`);
+      // clamp against neighbors + source-media bounds — bare clip.trim can overlap
+      let delta = clampTrimDelta(loc.track, loc.clip, a["edge"] as "in" | "out", a["delta"] as TimeTicks);
+      if (loc.clip.kind === "video" || loc.clip.kind === "audio") {
+        const assetDur = ctx.getProject().assets[loc.clip.assetId]?.durationTicks;
+        if (a["edge"] === "in") delta = Math.min(delta, loc.clip.duration - 1); // can't extend head past start=0 floor via in-edge shrink only
+        if (a["edge"] === "out" && assetDur !== undefined) {
+          delta = Math.min(delta, assetDur - loc.clip.sourceOut);
+        }
+      }
+      if (delta === 0) return fail("trim clamped to zero — edge is at a bound");
+      return editOps(ctx, mode, [{ type: "clip.trim", clipId: loc.clip.id, edge: a["edge"] as "in" | "out", delta }], "trim clip");
+    },
   });
 
   tools.push({
@@ -312,7 +334,14 @@ export function buildToolRegistry(): Map<string, ToolDef> {
     permission: "edit",
     args: { clipId: REQ("string"), start: TICKS, trackId: T("string") },
     run: async (ctx, a, mode) => {
-      const op: Op = { type: "clip.move", clipId: a["clipId"] as string, start: a["start"] as TimeTicks, ...(a["trackId"] ? { trackId: a["trackId"] as string } : {}) };
+      const loc = clipLoc(ctx, a["clipId"] as string);
+      if (!loc) return fail(`unknown clip ${a["clipId"]}`);
+      const track = a["trackId"] ? ctx.getProject().tracks.find((t) => t.id === a["trackId"]) : loc.track;
+      if (!track) return fail(`unknown track ${a["trackId"]}`);
+      if (track.kind !== loc.track.kind) return fail(`cannot move ${loc.clip.kind} clip onto ${track.kind} track`);
+      const start = resolvePlacement(track, loc.clip.id, a["start"] as TimeTicks, loc.clip.duration);
+      if (start === null) return fail("no room at that position (collision)");
+      const op: Op = { type: "clip.move", clipId: loc.clip.id, start, ...(track.id !== loc.track.id ? { trackId: track.id } : {}) };
       return editOps(ctx, mode, [op], "move clip");
     },
   });
@@ -335,7 +364,7 @@ export function buildToolRegistry(): Map<string, ToolDef> {
       const loc = clipLoc(ctx, a["clipId"] as string);
       if (!loc) return fail(`unknown clip ${a["clipId"]}`);
       const edge = a["edge"] as "in" | "out";
-      const transitions = { ...(loc.clip.transitions ?? {}), [edge]: { kind: (a["kind"] as string | undefined) ?? "fade", duration: a["duration"] as TimeTicks } };
+      const transitions = { ...(loc.clip.transitions ?? {}), [edge]: { type: (a["kind"] as "fade" | "dip-black" | undefined) ?? "fade", duration: a["duration"] as TimeTicks } };
       return editOps(ctx, mode, [{ type: "clip.set", clipId: loc.clip.id, patch: { transitions } }], "add transition");
     },
   });

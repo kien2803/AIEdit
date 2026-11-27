@@ -1,5 +1,5 @@
 import { ticks, type AssetId, type Project, type TimeTicks } from "@aiedit/core";
-import { loudnessStats, type AssetAnalysis } from "@aiedit/media-analysis";
+import { alignCaptions, loudnessStats, textMatchScore, type AssetAnalysis } from "@aiedit/media-analysis";
 import type { AgentContext, EditingPlan, PlanCaption, PlanSegment } from "./types.js";
 
 /**
@@ -9,9 +9,17 @@ import type { AgentContext, EditingPlan, PlanCaption, PlanSegment } from "./type
  *   LLMPlanner — asks a chat model for the same schema, validates + repairs.
  */
 
+/** Orchestrator-provided tool executor — planner requests, orchestrator runs + records. */
+export type ToolCallFn = (name: string, args: Record<string, unknown>) => Promise<{ ok: boolean; summary: string; data?: unknown }>;
+
 export interface EditPlanner {
   id: string;
-  plan(ctx: AgentContext, goal: string): Promise<EditingPlan>;
+  /**
+   * `callTool` lets the planner gather information mid-loop (tool-using
+   * agent). Planning-phase calls are restricted to read/analyze tools —
+   * planners must never mutate the timeline.
+   */
+  plan(ctx: AgentContext, goal: string, callTool?: ToolCallFn): Promise<EditingPlan>;
 }
 
 export interface ParsedGoal {
@@ -109,10 +117,22 @@ export class HeuristicPlanner implements EditPlanner {
       return Promise.reject(new Error("no usable footage — import video assets (and let analysis finish) first"));
     }
 
-    // rank: onset-rich + speech coverage wins; prefers longer usable windows
+    // rank: onset-rich + speech coverage wins; topic query boosts matches;
+    // prefers longer usable windows
     const score = (c: Candidate) =>
-      c.onsets * 0.4 + c.speechFrac * 1.2 + Math.min(1, ticks.toSeconds(c.sourceOut - c.sourceIn) / 10) * 0.3;
+      c.onsets * 0.4 + c.speechFrac * 1.2 + Math.min(1, ticks.toSeconds(c.sourceOut - c.sourceIn) / 10) * 0.3
+      + (g.query ? textMatchScore(g.query, c.description ?? "") * 0.8 : 0);
     const ranked = [...cands].sort((a, b) => score(b) - score(a));
+
+    // speech continuity: snap a candidate's end to the nearest transcript
+    // boundary so a cut doesn't chop a sentence mid-word
+    const snapToSpeech = (c: Candidate, out: TimeTicks): TimeTicks => {
+      const an = ctx.getAnalysis(c.assetId);
+      if (!an?.transcript.length) return out;
+      const ends = an.transcript.map((t) => t.end).filter((e) => e > c.sourceIn && e <= c.sourceOut);
+      const best = ends.reduce((b, e) => Math.abs(e - out) < Math.abs(b - out) ? e : b, out);
+      return Math.abs(best - out) <= ticks.fromSeconds(1.5) ? best : out;
+    };
 
     const segments: PlanSegment[] = [];
     let used = 0;
@@ -138,30 +158,32 @@ export class HeuristicPlanner implements EditPlanner {
       const remaining = target - used;
       const take = Math.min(remaining, next.sourceOut - next.sourceIn, ticks.fromSeconds(g.style === "dynamic" ? 6 : 12));
       if (take < ticks.fromSeconds(0.8)) continue;
+      const out = snapToSpeech(next, next.sourceIn + take);
+      if (out - next.sourceIn < ticks.fromSeconds(0.8)) continue;
       segments.push({
         purpose: segments.length === 1 ? "main" : "support",
-        assetId: next.assetId, sourceIn: next.sourceIn, sourceOut: next.sourceIn + take,
+        assetId: next.assetId, sourceIn: next.sourceIn, sourceOut: out,
         ...(next.description ? { note: next.description } : {}),
       });
-      used += take;
+      used += out - next.sourceIn;
       lastAsset.id = next.assetId;
     }
 
     if (used < target) notes.push(`footage exhausted — filled ${(ticks.toSeconds(used)).toFixed(1)}s of ${(ticks.toSeconds(target)).toFixed(1)}s target`);
 
-    // captions from transcripts overlapping chosen segments
+    // captions: transcript chunks aligned to the new timeline (readable length,
+    // sentence-boundary aware — not raw ASR segments pasted 1:1)
     const captions: PlanCaption[] = [];
     if (g.wantsCaptions) {
       let cursor = 0;
       for (const seg of segments) {
         const an = ctx.getAnalysis(seg.assetId);
-        const segs = an?.transcript.filter((t) => t.end > seg.sourceIn && t.start < seg.sourceOut) ?? [];
-        for (const t of segs) {
-          const rel = Math.max(0, t.start - seg.sourceIn);
+        const src = an?.transcript.filter((t) => t.end > seg.sourceIn && t.start < seg.sourceOut) ?? [];
+        for (const chunk of alignCaptions(src)) {
+          const rel = Math.max(0, chunk.start - seg.sourceIn);
           const start = cursor + rel;
-          const end = Math.min(cursor + (seg.sourceOut - seg.sourceIn), cursor + rel + (t.end - t.start));
-          const text = t.text.trim();
-          if (text && end - start > ticks.fromSeconds(0.4)) captions.push({ text, start, end });
+          const end = Math.min(cursor + (seg.sourceOut - seg.sourceIn), cursor + rel + (chunk.end - chunk.start));
+          if (end - start > ticks.fromSeconds(0.4)) captions.push({ text: chunk.text, start, end });
         }
         cursor += seg.sourceOut - seg.sourceIn;
       }
@@ -206,9 +228,14 @@ Rules: 90000 ticks = 1s. sourceIn/sourceOut are SOURCE positions inside the asse
 
 export class LLMPlanner implements EditPlanner {
   id = "llm";
-  constructor(private model: ModelClient, private maxRepairs = 1) {}
+  constructor(
+    private model: ModelClient,
+    private maxRepairs = 1,
+    /** max tool-call turns the model may take before emitting a plan. */
+    private maxToolTurns = 6,
+  ) {}
 
-  async plan(ctx: AgentContext, goal: string): Promise<EditingPlan> {
+  async plan(ctx: AgentContext, goal: string, callTool?: ToolCallFn): Promise<EditingPlan> {
     const p = ctx.getProject();
     const g = parseGoal(goal, p);
     const brief = {
@@ -218,7 +245,6 @@ export class LLMPlanner implements EditPlanner {
           id: a.id, name: a.name, kind: a.kind,
           durationTicks: a.durationTicks,
           scenes: an?.scenes.length ?? 0,
-          speech: an ? loudnessStats([] as number[]).speechLike || an.transcript.length > 0 : false,
           transcriptPreview: an?.transcript.slice(0, 5).map((t) => `[${ticks.toSeconds(t.start).toFixed(1)}s] ${t.text}`) ?? [],
           visualSummary: an?.visualSummary ?? null,
         };
@@ -226,23 +252,44 @@ export class LLMPlanner implements EditPlanner {
       target: { durationTicks: g.durationTicks, width: g.width, height: g.height },
     };
 
-    let prompt = `Project assets & target:\n${JSON.stringify(brief)}\n\nGoal: ${goal}\n${PLAN_SCHEMA}`;
+    const toolNote = callTool
+      ? `Before answering you may call tools: reply {"tool_call":{"name":"<tool>","args":{...}}} to run one; the result is fed back and you continue. Available: get_project_assets, get_timeline_summary, get_transcript, get_scene_segments, get_keyframes, search_media_moments, get_asset_metadata, inspect_timeline, inspect_audio.`
+      : "";
+    const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
+      { role: "system", content: "You are an editing planner. Output only the JSON EditingPlan described (or a tool_call when allowed)." },
+      { role: "user", content: `Project assets & target:\n${JSON.stringify(brief)}\n\nGoal: ${goal}\n${toolNote}\n${PLAN_SCHEMA}` },
+    ];
+
     let lastErr = "";
-    for (let attempt = 0; attempt <= this.maxRepairs; attempt++) {
-      const raw = await this.model.chat([
-        { role: "system", content: "You are an editing planner. Output only the JSON EditingPlan described." },
-        { role: "user", content: attempt ? `${prompt}\n\nPrevious reply was invalid: ${lastErr}. Fix it.` : prompt },
-      ]);
+    for (let attempt = 0; attempt <= this.maxRepairs + this.maxToolTurns; attempt++) {
+      const raw = await this.model.chat(messages);
+      const jsonText = raw.match(/\{[\s\S]*\}/)?.[0] ?? raw;
+      let parsed: Record<string, unknown>;
+      try { parsed = JSON.parse(jsonText); } catch { lastErr = "not JSON"; messages.push({ role: "user", content: "Reply was not valid JSON — output the schema only." }); continue; }
+
+      // ---- tool-using turn ----
+      const tc = parsed["tool_call"] as { name?: string; args?: Record<string, unknown> } | undefined;
+      if (tc?.name && callTool) {
+        const r = await callTool(tc.name, tc.args ?? {});
+        messages.push(
+          { role: "assistant", content: jsonText },
+          { role: "user", content: `tool ${tc.name} result: ${r.summary}${r.data ? " " + JSON.stringify(r.data).slice(0, 3000) : ""}` },
+        );
+        continue;
+      }
+
+      // ---- plan turn ----
       try {
-        const plan = coercePlan(JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] ?? raw), goal, g, p);
-        const err = validatePlan(p, plan);
+        const plan = coercePlan(parsed, goal, g, p);
+        const err = validatePlan(ctx.getProject(), plan);
         if (!err) return plan;
         lastErr = err;
       } catch (e) {
         lastErr = e instanceof Error ? e.message : String(e);
       }
+      messages.push({ role: "user", content: `Invalid plan: ${lastErr}. Fix it.` });
     }
-    throw new Error(`LLM plan invalid after ${this.maxRepairs + 1} attempts: ${lastErr}`);
+    throw new Error(`LLM planner exhausted ${this.maxRepairs + this.maxToolTurns + 1} turns: ${lastErr}`);
   }
 }
 

@@ -21,12 +21,13 @@ const STORE = "analysis";
 export class IdbAnalysisCache implements AnalysisCache {
   private dbp: Promise<IDBDatabase> | null = null;
   private db(): Promise<IDBDatabase> {
-    this.dbp ??= new Promise((resolve, reject) => {
+    // on failure reset dbp — a rejected promise must not poison future calls
+    this.dbp ??= new Promise<IDBDatabase>((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => req.result.createObjectStore(STORE);
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
-    });
+    }).catch((e) => { this.dbp = null; throw e; });
     return this.dbp;
   }
   private tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {

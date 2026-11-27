@@ -39,16 +39,48 @@ export async function reviewEdit(
     }
   }
 
-  // --- kept silence inside used clips ---
+  // --- kept silence + missing audio inside used clips ---
   if (vTrack) {
     for (const c of clips) {
       if (c.kind !== "video") continue;
       const an = ctx.getAnalysis(c.assetId);
+      if (an?.status === "completed" && !an.audioEvents.length) {
+        issues.push({ kind: "no_audio", severity: "warn", at: c.start, message: `${p.assets[c.assetId]?.name ?? c.assetId}: no audio events — source likely silent` });
+      }
       const kept = an?.audioEvents.filter((e) => e.kind === "silence" && e.start >= c.sourceIn && e.end <= c.sourceOut && e.end - e.start > 90_000) ?? [];
       for (const s of kept) {
         issues.push({ kind: "silence_kept", severity: "warn", at: c.start, message: `clip keeps ${(ticks.toSeconds(s.end - s.start)).toFixed(1)}s silence in-source` });
       }
     }
+  }
+
+  // --- audio levels: gain outside sane range risks clipping/invisibility ---
+  if (vTrack) {
+    for (const c of clips) {
+      if (c.kind === "video" && (c.gain ?? 1) > 1.5) {
+        issues.push({ kind: "audio_loud", severity: "warn", at: c.start, message: `clip gain ${(c.gain ?? 1).toFixed(2)} — clipping risk` });
+      }
+    }
+  }
+
+  // --- pacing: shot length vs declared style ---
+  if (vTrack && clips.length >= 2) {
+    const shotLens = clips.map((c) => ticks.toSeconds(c.duration));
+    const avg = shotLens.reduce((a, b) => a + b, 0) / shotLens.length;
+    if (plan.style === "dynamic" && avg > 10) {
+      issues.push({ kind: "pacing", severity: "warn", message: `avg shot ${avg.toFixed(1)}s — too slow for "dynamic"` });
+    } else if (plan.style === "calm" && avg < 2) {
+      issues.push({ kind: "pacing", severity: "warn", message: `avg shot ${avg.toFixed(1)}s — jarring for "calm"` });
+    }
+  }
+
+  // --- audio bed: plan asked for music but none landed ---
+  const aTrack = p.tracks.find((t) => aiTrackIds.includes(t.id) && t.kind === "audio");
+  if (plan.audio?.musicAssetId && (!aTrack || !aTrack.clips.length)) {
+    issues.push({ kind: "music_missing", severity: "warn", message: "plan has music but no audio clip was created" });
+  }
+  if (aTrack?.clips.length && aTrack.clips.every((c) => c.kind === "audio" && (c.gain ?? 1) <= 0)) {
+    issues.push({ kind: "music_missing", severity: "warn", message: "music bed gain is 0 — inaudible" });
   }
 
   // --- captions: overlap + overflow ---
@@ -63,6 +95,12 @@ export async function reviewEdit(
     for (const c of caps) {
       if (c.kind === "text" && c.content.length > 42) {
         issues.push({ kind: "caption_overflow", severity: "warn", at: c.start, message: `caption ${c.content.length} chars — likely overflows` });
+      }
+      if (c.duration < ticks.fromSeconds(0.5)) {
+        issues.push({ kind: "caption_timing", severity: "warn", at: c.start, message: `caption only ${(ticks.toSeconds(c.duration)).toFixed(1)}s — unreadable` });
+      }
+      if (c.duration > ticks.fromSeconds(6)) {
+        issues.push({ kind: "caption_timing", severity: "warn", at: c.start, message: `caption stays ${(ticks.toSeconds(c.duration)).toFixed(1)}s — stale` });
       }
     }
   }

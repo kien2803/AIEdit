@@ -86,8 +86,14 @@ function refIssue(project: Project, op: Op, created: { assets: Set<string>; trac
       created.clips.add(c.id);
       return null;
     }
+    case "clip.split": {
+      if (!clipOk(op.clipId)) return `unknown clip ${op.clipId}`;
+      // the right piece gets newClipId — later ops in the batch may reference it
+      if (op.newClipId) created.clips.add(op.newClipId);
+      return null;
+    }
     case "clip.remove": case "clip.replace": case "clip.move": case "clip.trim":
-    case "clip.split": case "clip.setSpeed": case "clip.set":
+    case "clip.setSpeed": case "clip.set":
     case "effect.add": case "effect.remove": case "effect.setParam":
     case "key.set": case "key.remove": case "key.toggle":
       return clipOk(op.clipId) ? null : `unknown clip ${op.clipId}`;

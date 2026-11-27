@@ -5,7 +5,7 @@ import {
 } from "@aiedit/core";
 import type { AssetAnalysis } from "@aiedit/media-analysis";
 import { planToOps } from "../src/compile.js";
-import { Orchestrator } from "../src/orchestrator.js";
+import { Orchestrator, planRevision } from "../src/orchestrator.js";
 import { collectCandidates, HeuristicPlanner, parseGoal, validatePlan } from "../src/planner.js";
 import { reviewEdit } from "../src/review.js";
 import { buildToolRegistry, validateArgs } from "../src/tools.js";
@@ -155,7 +155,11 @@ describe("validatePlan + planToOps", () => {
     d.dispatch(ops, "test");
     const vTrack = d.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
     expect(vTrack.clips.length).toBe(2);
-    expect(vTrack.clips[0]!.transitions?.out?.type).toBe("fade");
+    // first clip fades in; asset boundary v1→v2 gets dip-black; last fades out
+    expect(vTrack.clips[0]!.transitions?.in?.type).toBe("fade");
+    expect(vTrack.clips[1]!.transitions?.in?.type).toBe("dip-black");
+    expect(vTrack.clips[1]!.transitions?.out?.type).toBe("fade");
+    expect(vTrack.clips[0]!.transitions?.out).toBeUndefined(); // no double dip at cuts
     // text captions land on their own track
     const tTrack = d.project.tracks.find((t) => t.name.startsWith("AI-T"))!;
     expect(tTrack.clips[0]!.kind).toBe("text");
@@ -171,6 +175,49 @@ describe("validatePlan + planToOps", () => {
     const music = aTrack.clips[0]!;
     expect(music.kind === "audio" && music.gain).toBe(0.25);
     expect(music.duration).toBe(8 * S); // trimmed to program length
+  });
+
+  it("cover-fits footage when source aspect ≠ canvas aspect", () => {
+    const p = projectWithAssets();
+    p.assets["v1"]!.width = 1920;
+    p.assets["v1"]!.height = 1080; // 16:9 into 9:16 canvas
+    const { ops } = planToOps(p, plan());
+    const d = new Dispatcher(p);
+    d.dispatch(ops, "t");
+    const c = d.project.tracks.find((t) => t.name.startsWith("AI-V"))!.clips[0]!;
+    expect(c.kind === "video" && c.fit).toBe("cover");
+  });
+});
+
+describe("planRevision", () => {
+  it("excises mid-clip silence via split+trim+move and closes the gap", () => {
+    const p = projectWithAssets();
+    const { ctx } = makeCtx(p, { v1: analysis("v1") }); // silence 12–15s
+    const { ops, trackIds } = planToOps(p, {
+      goal: "g", format: { width: 1080, height: 1920, durationTicks: 7 * S }, style: "dynamic",
+      segments: [{ purpose: "main", assetId: "v1", sourceIn: 11 * S, sourceOut: 18 * S }],
+      captions: [], audio: {}, transitionTicks: 0, rationale: "r",
+    });
+    ctx.applyOps(ops, "t", "autopilot" as AgentMode);
+    const track = ctx.getProject().tracks.find((t) => trackIds.includes(t.id) && t.kind === "video")!;
+    const clip = track.clips[0]!;
+    const fix = planRevision(
+      { format: { durationTicks: 4 * S } },
+      [{ kind: "silence_kept", severity: "warn", at: clip.start, message: "x" }],
+      ctx, trackIds,
+    );
+    expect(fix.map((o) => o.type)).toEqual(["clip.split", "clip.trim", "clip.move"]);
+    ctx.applyOps(fix, "rev", "autopilot" as AgentMode);
+    const tr2 = ctx.getProject().tracks.find((t) => trackIds.includes(t.id) && t.kind === "video")!;
+    const sorted = [...tr2.clips].sort((a, b) => a.start - b.start);
+    expect(sorted.length).toBe(2);
+    // contiguous — no gap left by the excision
+    expect(sorted[1]!.start).toBe(sorted[0]!.start + sorted[0]!.duration);
+    // silence window 12–15s fully excluded from both pieces' source ranges
+    for (const c of sorted) {
+      if (c.kind !== "video") continue;
+      expect(c.sourceOut <= 12 * S || c.sourceIn >= 15 * S).toBe(true);
+    }
   });
 });
 
@@ -273,5 +320,58 @@ describe("Orchestrator end-to-end", () => {
     expect(run.status).toBe("completed");
     const calls = run.toolCalls.map((t) => t.tool);
     expect(calls).toContain("analyze_media");
+  });
+
+  it("tool-using planner: model calls read tools mid-loop, then emits a plan", async () => {
+    const { LLMPlanner } = await import("../src/planner.js");
+    const p = projectWithAssets();
+    const { ctx, dispatcher } = makeCtx(p, { v1: analysis("v1"), v2: analysis("v2") });
+    const calls: string[] = [];
+    const model = {
+      chat: async () => {
+        calls.push("chat");
+        if (calls.length === 1) {
+          return JSON.stringify({ tool_call: { name: "get_timeline_summary", args: {} } });
+        }
+        return JSON.stringify({
+          rationale: "scripted",
+          segments: [{ purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 5 * S }],
+          captions: [], transitionTicks: 0,
+        });
+      },
+    };
+    const orch = new Orchestrator({ ctx, planner: new LLMPlanner(model) });
+    const run = await orch.start("make a 6s video", "autopilot");
+    expect(run.status).toBe("completed");
+    // the mid-planning tool call was executed + recorded by the orchestrator
+    expect(run.toolCalls.some((t) => t.tool === "get_timeline_summary" && t.ok)).toBe(true);
+    const vTrack = dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V"))!;
+    expect(vTrack.clips.length).toBe(1);
+  });
+
+  it("planning phase blocks edit tools — model gets a refusal, not a mutation", async () => {
+    const { LLMPlanner } = await import("../src/planner.js");
+    const p = projectWithAssets();
+    const { ctx, dispatcher } = makeCtx(p, { v1: analysis("v1"), v2: analysis("v2") });
+    let turn = 0;
+    const model = {
+      chat: async () => {
+        turn++;
+        if (turn === 1) return JSON.stringify({ tool_call: { name: "add_clip", args: { assetId: "v1", trackId: "x", sourceIn: 0, sourceOut: S, start: 0 } } });
+        return JSON.stringify({
+          rationale: "r",
+          segments: [{ purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 5 * S }],
+          captions: [], transitionTicks: 0,
+        });
+      },
+    };
+    const orch = new Orchestrator({ ctx, planner: new LLMPlanner(model) });
+    const run = await orch.start("make a 6s video", "autopilot");
+    expect(run.status).toBe("completed");
+    const blocked = run.toolCalls.find((t) => t.tool === "add_clip");
+    expect(blocked?.ok).toBe(false);
+    expect(blocked?.resultSummary).toMatch(/not allowed/i);
+    // timeline only contains what the PLAN produced (1 clip), not the tool's
+    expect(dispatcher.project.tracks.find((t) => t.name.startsWith("AI-V"))!.clips.length).toBe(1);
   });
 });

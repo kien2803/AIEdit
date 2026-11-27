@@ -13,6 +13,8 @@ import type { EditingPlan } from "./types.js";
 export interface CompileResult {
   ops: Op[];
   warnings: string[];
+  /** ids of the tracks this batch creates — review/revise must use THESE, not a name scan. */
+  trackIds: string[];
   /** clip ids per segment index — used by review fixes. */
   clipIds: string[];
   captionClipIds: string[];
@@ -37,8 +39,11 @@ export function planToOps(
   // dedicated AI video track — always fresh, never touches user tracks
   const vTrack = createTrack("video", `AI-V${project.tracks.filter((t) => t.kind === "video").length + 1}`, idGen("track"));
   ops.push({ type: "track.add", track: vTrack });
+  const trackIds: string[] = [vTrack.id];
 
+  const canvasAspect = width / height;
   let cursor: TimeTicks = 0;
+  let prevAssetId: string | null = null;
   for (const [i, seg] of plan.segments.entries()) {
     const asset = project.assets[seg.assetId];
     if (!asset) { warnings.push(`segment ${i}: missing asset ${seg.assetId} — skipped`); continue; }
@@ -46,21 +51,41 @@ export function planToOps(
     const sourceOut = dur !== undefined ? Math.min(seg.sourceOut, dur) : seg.sourceOut;
     if (sourceOut - seg.sourceIn <= 0) { warnings.push(`segment ${i}: empty range — skipped`); continue; }
     const clip = makeVideoClip({ id: idGen("clip"), assetId: asset.id, start: cursor, sourceIn: seg.sourceIn, sourceOut });
+    // aspect adaptation: cover-fit (crop) when source aspect clearly differs from canvas
+    if (asset.width && asset.height) {
+      const srcAspect = asset.width / asset.height;
+      if (Math.abs(srcAspect - canvasAspect) / canvasAspect > 0.15) clip.fit = "cover";
+    }
+    // transitions: fade in on the first clip + fade out on the last;
+    // dip-black ONLY across asset boundaries — same-asset cuts stay hard
+    const isFirst = clipIds.length === 0;
+    const assetBoundary = prevAssetId !== null && prevAssetId !== asset.id;
     if (plan.transitionTicks > 0) {
       clip.transitions = {
-        ...(i > 0 ? { in: { type: "fade" as const, duration: plan.transitionTicks } } : {}),
-        ...(i < plan.segments.length - 1 ? { out: { type: "fade" as const, duration: plan.transitionTicks } } : {}),
+        ...(isFirst || assetBoundary ? { in: { type: (isFirst ? "fade" : "dip-black") as "fade" | "dip-black", duration: plan.transitionTicks } } : {}),
       };
     }
     clipIds.push(clip.id);
     ops.push({ type: "clip.add", trackId: vTrack.id, clip });
     cursor += clip.duration;
+    prevAssetId = asset.id;
+  }
+  // program fade-out on the last clip — set on the previous clip.add op (same batch)
+  if (clipIds.length && plan.transitionTicks > 0) {
+    const lastAdd = ops.filter((o): o is Extract<Op, { type: "clip.add" }> => o.type === "clip.add").at(-1);
+    if (lastAdd && lastAdd.clip.kind === "video") {
+      lastAdd.clip.transitions = {
+        ...lastAdd.clip.transitions,
+        out: { type: "fade", duration: plan.transitionTicks },
+      };
+    }
   }
 
   // captions → dedicated text track
   if (plan.captions.length) {
     const tTrack = createTrack("text", `AI-T${project.tracks.filter((t) => t.kind === "text").length + 1}`, idGen("track"));
     ops.push({ type: "track.add", track: tTrack });
+    trackIds.push(tTrack.id);
     for (const cap of plan.captions) {
       if (cap.end <= cap.start || !cap.text.trim()) continue;
       const clip = makeTextClip({ id: idGen("clip"), start: cap.start, duration: cap.end - cap.start, content: cap.text });
@@ -77,6 +102,7 @@ export function planToOps(
     if (music?.durationTicks) {
       const aTrack = createTrack("audio", `AI-A${project.tracks.filter((t) => t.kind === "audio").length + 1}`, idGen("track"));
       ops.push({ type: "track.add", track: aTrack });
+      trackIds.push(aTrack.id);
       const clip = makeAudioClip({
         id: idGen("clip"), assetId: music.id, start: 0,
         sourceIn: 0, sourceOut: Math.min(music.durationTicks, cursor),
@@ -90,5 +116,5 @@ export function planToOps(
     }
   }
 
-  return { ops, warnings, clipIds, captionClipIds };
+  return { ops, warnings, trackIds, clipIds, captionClipIds };
 }

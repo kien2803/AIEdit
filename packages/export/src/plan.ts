@@ -183,11 +183,17 @@ function clipSrcH(p: Project, clip: VideoClip | AudioClip): number {
   return p.assets[clip.assetId]?.height ?? p.settings.height;
 }
 
+/** fit factor — mirrors compositor: "cover" crops overflow, "contain" letterboxes. */
+function fitFactor(clip: Clip, W: number, H: number, srcW: number, srcH: number): number {
+  const cover = "fit" in clip && clip.fit === "cover";
+  return cover ? Math.max(W / srcW, H / srcH) : Math.min(W / srcW, H / srcH);
+}
+
 /** Center position of a clip inside the project frame → ffmpeg overlay x:y. */
 function overlayXY(clip: Clip, W: number, H: number, srcW: number, srcH: number): { x: number; y: number } {
   const tr = "static" in clip.transform ? clip.transform.static : clip.transform.keys[0]?.value;
   const sx = tr?.scaleX ?? 1, sy = tr?.scaleY ?? 1;
-  const fit = Math.min(W / srcW, H / srcH);
+  const fit = fitFactor(clip, W, H, srcW, srcH);
   const w = srcW * fit * sx;
   const h = srcH * fit * sy;
   const cx = W / 2 + (tr?.x ?? 0);
@@ -203,7 +209,7 @@ function videoChain(project: Project, clip: VideoClip, inputIdx: number): string
   const sx = tr?.scaleX ?? 1, sy = tr?.scaleY ?? 1;
   const srcW = clipSrcW(project, clip);
   const srcH = clipSrcH(project, clip);
-  const fit = Math.min(W / srcW, H / srcH);
+  const fit = fitFactor(clip, W, H, srcW, srcH);
   const w = Math.max(2, Math.round(srcW * fit * sx));
   const h = Math.max(2, Math.round(srcH * fit * sy));
 

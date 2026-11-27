@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./transcript.js";
 export * from "./audio.js";
 export * from "./scenes.js";
 export * from "./frames.js";

@@ -77,8 +77,11 @@ export class Orchestrator {
     this.emit(run, "status", status);
   }
 
-  /** Execute a registered tool with timeout + recording. */
-  async callTool(run: AgentRun, name: string, args: Record<string, unknown>): Promise<{ ok: boolean; summary: string; data?: unknown }> {
+  /** Execute a registered tool with timeout + recording. `planning` phase blocks edit tools. */
+  async callTool(
+    run: AgentRun, name: string, args: Record<string, unknown>,
+    opts: { planning?: boolean } = {},
+  ): Promise<{ ok: boolean; summary: string; data?: unknown }> {
     const tool = this.tools.get(name);
     const at = Date.now();
     const rec = (ok_: boolean, summary: string): void => {
@@ -86,6 +89,10 @@ export class Orchestrator {
       this.emit(run, "tool", `${name}: ${summary.slice(0, 120)}`);
     };
     if (!tool) { rec(false, `unknown tool ${name}`); return { ok: false, summary: `unknown tool ${name}` }; }
+    if (opts.planning && tool.permission !== "read" && tool.permission !== "analyze") {
+      rec(false, `tool ${name} (${tool.permission}) not allowed while planning`);
+      return { ok: false, summary: `tool ${name} requires ${tool.permission} permission — not allowed while planning` };
+    }
     if (run.toolCalls.length >= this.limits.maxToolCalls) { rec(false, "tool-call budget exhausted"); return { ok: false, summary: "budget exhausted" }; }
     const argErr = validateArgs(tool.args, args);
     if (argErr) { rec(false, argErr); return { ok: false, summary: `bad args: ${argErr}` }; }
@@ -138,7 +145,11 @@ export class Orchestrator {
       // ---------- PLANNING ----------
       await this.gate(run);
       this.setStatus(run, "planning");
-      const plan = await this.deps.planner.plan(ctx, goal);
+      // planner may call read/analyze tools mid-loop — recorded in run.toolCalls
+      const plan = await this.deps.planner.plan(
+        ctx, goal,
+        (n, a) => this.callTool(run, n, a, { planning: true }),
+      );
       run.plan = plan;
       this.emit(run, "plan", plan.rationale, plan);
 
@@ -148,10 +159,12 @@ export class Orchestrator {
       if (planErr) return finish("failed", `invalid plan: ${planErr}`);
 
       // ---------- EXECUTE → REVIEW → REVISE loop ----------
+      let aiTrackIds: string[] = [];
       for (;;) {
         await this.gate(run);
         this.setStatus(run, "executing");
         const compiled = planToOps(ctx.getProject(), plan);
+        aiTrackIds = compiled.trackIds;
         for (const w of compiled.warnings) this.emit(run, "note", w);
         const check = validateOps(ctx.getProject(), compiled.ops);
         if (!check.ok) {
@@ -170,8 +183,7 @@ export class Orchestrator {
         // ---------- REVIEWING ----------
         await this.gate(run);
         this.setStatus(run, "reviewing");
-        const aiTracks = ctx.getProject().tracks.filter((t) => t.name.startsWith("AI-")).map((t) => t.id);
-        const review = await reviewEdit(ctx, plan, aiTracks);
+        const review = await reviewEdit(ctx, plan, aiTrackIds);
         run.review = review;
         this.emit(run, "review", review.ok
           ? `review clean (${review.inspected.renderedFrames} frames inspected)`
@@ -186,7 +198,7 @@ export class Orchestrator {
         // ---------- REVISING ----------
         this.setStatus(run, "revising");
         run.iterations++;
-        const fix = planRevision(plan, review.issues, ctx);
+        const fix = planRevision(plan, review.issues, ctx, aiTrackIds);
         if (!fix.length) {
           this.emit(run, "note", "no automatic revision for remaining issues — finishing for manual polish");
           return finish("completed");
@@ -208,19 +220,27 @@ export class Orchestrator {
 
 /**
  * Map review issues → corrective ops (deterministic, conservative):
- * overrun → trim last clip; underrun → nothing (needs more footage);
- * silence_kept → trim the clip's offending source range; gaps →
- * should not happen post-compile, but shift later clips closed.
+ * overrun → trim last clip's tail; gap → shift the next clip closed;
+ * silence_kept → excise the silent range mid-clip via split+trim+move
+ * (split at silence start, trim the right piece's in-edge past the
+ * silence, move it back to close the gap).
  */
-function planRevision(plan: { format: { durationTicks: TimeTicks } }, issues: ReviewIssue[], ctx: AgentContext): Op[] {
+export function planRevision(
+  plan: { format: { durationTicks: TimeTicks } },
+  issues: ReviewIssue[],
+  ctx: AgentContext,
+  aiTrackIds: string[],
+): Op[] {
   const p = ctx.getProject();
   const ops: Op[] = [];
-  const aiTrack = p.tracks.find((t) => t.name.startsWith("AI-") && t.kind === "video");
+  const aiTrack = p.tracks.find((t) => aiTrackIds.includes(t.id) && t.kind === "video");
   if (!aiTrack) return ops;
   const clips = [...aiTrack.clips].sort((a, b) => a.start - b.start);
 
   for (const issue of issues) {
-    if (issue.severity !== "error" && issue.kind !== "overrun" && issue.kind !== "silence_kept") continue;
+    const fixable = new Set(["gap", "overrun", "silence_kept", "caption_overflow"]);
+    if (!fixable.has(issue.kind)) continue;
+    if (issue.severity !== "error" && !["overrun", "silence_kept", "caption_overflow"].includes(issue.kind)) continue;
     if (issue.kind === "gap" && issue.at !== undefined) {
       const next = clips.find((c) => c.start > (issue.at ?? 0));
       if (next) ops.push({ type: "clip.move", clipId: next.id, start: issue.at });
@@ -230,13 +250,42 @@ function planRevision(plan: { format: { durationTicks: TimeTicks } }, issues: Re
         const over = last.start + last.duration - plan.format.durationTicks;
         ops.push({ type: "clip.trim", clipId: last.id, edge: "out", delta: -over });
       }
+    } else if (issue.kind === "caption_overflow" && issue.at !== undefined) {
+      // overlapping captions: push the later one to the previous caption's end
+      const tTrack = p.tracks.find((t) => aiTrackIds.includes(t.id) && t.kind === "text");
+      if (tTrack) {
+        const caps = [...tTrack.clips].sort((a, b) => a.start - b.start);
+        const idx = caps.findIndex((c) => c.start === issue.at);
+        if (idx > 0) {
+          const prevEnd = caps[idx - 1]!.start + caps[idx - 1]!.duration;
+          if (caps[idx]!.start < prevEnd) {
+            ops.push({ type: "clip.move", clipId: caps[idx]!.id, start: prevEnd });
+          }
+        }
+      }
     } else if (issue.kind === "silence_kept" && issue.at !== undefined) {
       const clip = clips.find((c) => c.start === issue.at);
-      if (clip && clip.kind === "video") {
+      if (clip?.kind === "video") {
         const an = ctx.getAnalysis(clip.assetId);
         const s = an?.audioEvents.find((e) => e.kind === "silence" && e.start >= clip.sourceIn && e.end <= clip.sourceOut && e.end - e.start > 90_000);
-        if (s) {
-          ops.push({ type: "clip.trim", clipId: clip.id, edge: "out", delta: -(s.end - s.start) });
+        if (s && Math.abs(clip.speed) === 1) {
+          const silStartTl = clip.start + (s.start - clip.sourceIn); // silence start on timeline
+          const silLen = s.end - s.start;
+          const rightId = ctx.newId("clip");
+          ops.push(
+            { type: "clip.split", clipId: clip.id, at: silStartTl, newClipId: rightId },
+            { type: "clip.trim", clipId: rightId, edge: "in", delta: silLen },
+            { type: "clip.move", clipId: rightId, start: silStartTl },
+          );
+          // ripple-close on AI tracks: shift everything after the cut left
+          for (const t of p.tracks) {
+            if (!aiTrackIds.includes(t.id)) continue;
+            for (const other of t.clips) {
+              if (other.id !== clip.id && other.start >= silStartTl + silLen) {
+                ops.push({ type: "clip.move", clipId: other.id, start: other.start - silLen });
+              }
+            }
+          }
         }
       }
     }

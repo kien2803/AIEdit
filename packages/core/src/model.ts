@@ -72,6 +72,8 @@ export interface TransitionSpec {
 export interface VideoClip extends ClipBase {
   kind: "video";
   assetId: AssetId;
+  /** Frame fitting when source aspect ≠ canvas aspect. Default "contain" (letterbox). */
+  fit?: "contain" | "cover";
   /** In/out points in source media time. */
   sourceIn: TimeTicks;
   sourceOut: TimeTicks;
