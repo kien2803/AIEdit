@@ -1,6 +1,6 @@
 import React from "react";
-import type { Clip, SceneElement, Transform } from "@aiedit/core";
-import { findClip, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget } from "@aiedit/core";
+import type { Clip, SceneClip, SceneElement, TrackTransition, Transform } from "@aiedit/core";
+import { findClip, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
 import { useEditor } from "./store.js";
@@ -115,7 +115,14 @@ function ClipInspector({ clip }: { clip: Clip }) {
         </div>
       )}
 
-      {clip.kind === "scene" && <SceneSection clipId={clip.id} sceneId={clip.sceneId} />}
+      {clip.kind === "scene" && (
+        <>
+          <SceneTimingSection clip={clip} />
+          <SceneSection clip={clip} />
+        </>
+      )}
+
+      {clip.kind !== "audio" && <ABTransitionSection clip={clip} />}
 
       <div className="in-sec">
         <h4>Transitions</h4>
@@ -241,9 +248,103 @@ function TransitionRow({ clip, edge }: { clip: Clip; edge: "in" | "out" }) {
   );
 }
 
-function SceneSection({ clipId, sceneId }: { clipId: string; sceneId: string }) {
+/** SceneClip composition-time controls: local rate, loop/pingpong, freeze (P4). */
+function SceneTimingSection({ clip }: { clip: SceneClip }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const set = (patch: { speed?: number; loop?: boolean; pingpong?: boolean; freezeAt?: number | null }) =>
+    dispatch([{ type: "clip.set", clipId: clip.id, patch }], "scene timing");
+  return (
+    <div className="in-sec">
+      <h4>Composition</h4>
+      <Num label="Speed" value={clip.speed ?? 1} step={0.1} min={0.1} max={8}
+        onChange={(v) => set({ speed: v })} />
+      <label className="in-num">
+        <span>Loop</span>
+        <input type="checkbox" checked={clip.loop ?? false} onChange={(e) => set({ loop: e.target.checked })} />
+      </label>
+      <label className="in-num">
+        <span>Pingpong</span>
+        <input type="checkbox" checked={clip.pingpong ?? false} disabled={!clip.loop}
+          onChange={(e) => set({ pingpong: e.target.checked })} />
+      </label>
+      <label className="in-num">
+        <span>Freeze</span>
+        <input
+          type="checkbox" checked={clip.freezeAt !== undefined}
+          onChange={(e) => set({ freezeAt: e.target.checked ? 0 : null })} />
+      </label>
+      {clip.freezeAt !== undefined && (
+        <Num label="Freeze at (s)" value={ticks.toSeconds(clip.freezeAt)} step={0.1} min={0}
+          onChange={(v) => set({ freezeAt: ticks.fromSeconds(v) })} />
+      )}
+    </div>
+  );
+}
+
+/**
+ * First-class A/B transitions on the track (P5). Shown for the selected clip:
+ * incoming (this clip = destination), outgoing (this clip = source), plus a
+ * one-click create against the previous visual clip.
+ */
+function ABTransitionSection({ clip }: { clip: Clip }) {
   const project = useEditor((s) => s.project);
   const dispatch = useEditor((s) => s.dispatch);
+  const loc = findClip(project, clip.id);
+  if (!loc) return null;
+  const { track } = loc;
+  const incoming = track.transitions?.find((x) => x.bId === clip.id);
+  const outgoing = track.transitions?.find((x) => x.aId === clip.id);
+  const prev = [...track.clips]
+    .filter((c) => c.kind !== "audio" && c.kind !== "adjustment" && c.start < clip.start)
+    .sort((a, b) => b.start - a.start)[0];
+  const canAdd = !incoming && prev !== undefined;
+
+  const setTr = (tr: TrackTransition, patch: Partial<TrackTransition>) =>
+    dispatch([{ type: "transition.set", trackId: track.id, transitionId: tr.id, patch }], "transition");
+
+  const trEditor = (tr: TrackTransition, dir: "in" | "out") => (
+    <div className="in-effect" key={tr.id}>
+      <div className="in-effect-head">
+        <span>{dir === "in" ? "From previous" : "To next"}</span>
+        <button onClick={() => dispatch([{ type: "transition.remove", trackId: track.id, transitionId: tr.id }], "remove transition")} aria-label="Remove transition">×</button>
+      </div>
+      <div className="in-num">
+        <span>Style</span>
+        <select value={tr.presentation} onChange={(e) => setTr(tr, { presentation: e.target.value as TrackTransition["presentation"] })}>
+          {TRANSITION_PRESENTATIONS.map((p) => <option key={p} value={p}>{p}</option>)}
+        </select>
+      </div>
+      <div className="in-num">
+        <span>Timing</span>
+        <select value={tr.timing} onChange={(e) => setTr(tr, { timing: e.target.value as TrackTransition["timing"] })}>
+          {TRANSITION_TIMINGS.map((p) => <option key={p} value={p}>{p}</option>)}
+        </select>
+      </div>
+      <Num label="Duration (s)" value={ticks.toSeconds(tr.duration)} step={0.1} min={0.1} max={4}
+        onChange={(v) => setTr(tr, { duration: ticks.fromSeconds(v) })} />
+    </div>
+  );
+
+  return (
+    <div className="in-sec">
+      <h4>A/B transition</h4>
+      {incoming && trEditor(incoming, "in")}
+      {outgoing && trEditor(outgoing, "out")}
+      {!incoming && !outgoing && !canAdd && <div className="in-meta"><span>No adjacent clip</span></div>}
+      {canAdd && (
+        <button onClick={() => dispatch([{
+          type: "transition.add", trackId: track.id,
+          transition: { id: newId("tr"), aId: prev!.id, bId: clip.id, duration: ticks.fromSeconds(0.5), timing: "ease-in-out", presentation: "crossfade" },
+        }], "add transition")}>+ Transition from previous</button>
+      )}
+    </div>
+  );
+}
+
+function SceneSection({ clip }: { clip: SceneClip }) {
+  const project = useEditor((s) => s.project);
+  const dispatch = useEditor((s) => s.dispatch);
+  const { id: clipId, sceneId } = clip;
   const scene = project.scenes[sceneId];
   const [selEl, setSelEl] = React.useState<string | null>(null);
   if (!scene) return null;
@@ -271,6 +372,54 @@ function SceneSection({ clipId, sceneId }: { clipId: string; sceneId: string }) 
         ))}
       </div>
       {selected && <ElementInspector sceneId={sceneId} el={selected} />}
+      <SceneParams clip={clip} elements={flat(scene.elements).map(({ el }) => el)} />
+    </div>
+  );
+}
+
+/**
+ * Per-instance param overrides ("elementId.propId" → value). The scene stays
+ * shared; each SceneClip can restyle/retime individual elements (P4).
+ */
+function SceneParams({ clip, elements }: { clip: SceneClip; elements: SceneElement[] }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const [elId, setElId] = React.useState("");
+  const [prop, setProp] = React.useState("opacity");
+  const [val, setVal] = React.useState("");
+  const params = clip.params ?? {};
+  const keys = Object.keys(params);
+  const setParams = (next: SceneClip["params"]) =>
+    dispatch([{ type: "clip.set", clipId: clip.id, patch: { params: next } }], "scene params");
+  const add = () => {
+    if (!elId || !prop || val === "") return;
+    const n = Number(val);
+    setParams({ ...params, [`${elId}.${prop}`]: Number.isFinite(n) && val.trim() !== "" && !Number.isNaN(n) ? n : val });
+    setVal("");
+  };
+  const editable = elements.filter((e) => e.kind !== "group");
+  const PROPS = ["opacity", "x", "y", "scaleX", "scaleY", "rotation", "w", "h", "cornerRadius", "fontSize", "fill", "color", "content"];
+  return (
+    <div style={{ marginTop: 8 }}>
+      <h4>Clip params</h4>
+      {keys.length === 0 && <div className="in-meta"><span>No overrides</span></div>}
+      {keys.map((k) => (
+        <div key={k} className="in-el">
+          <span className="in-el-kind">{k.split(".")[1]}</span>
+          <span>{k.split(".")[0]} = {String(params[k])}</span>
+          <button onClick={() => { const n = { ...params }; delete n[k]; setParams(n); }}>×</button>
+        </div>
+      ))}
+      <div className="in-num" style={{ flexWrap: "wrap" }}>
+        <select value={elId} onChange={(e) => setElId(e.target.value)}>
+          <option value="">element…</option>
+          {editable.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+        </select>
+        <select value={prop} onChange={(e) => setProp(e.target.value)}>
+          {PROPS.map((p) => <option key={p} value={p}>{p}</option>)}
+        </select>
+        <input value={val} placeholder="value" style={{ width: 64 }} onChange={(e) => setVal(e.target.value)} />
+        <button onClick={add} disabled={!elId || val === ""}>set</button>
+      </div>
     </div>
   );
 }

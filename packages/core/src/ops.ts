@@ -2,9 +2,9 @@ import { produce, type Draft } from "immer";
 import type {
   AdjustmentClip, AudioClip, Clip, ClipId, EffectInstance, EaseSpec, Keyframed, Marker, MediaAsset,
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
-  TextStyle, Track, TrackId, Transform, VideoClip,
+  TextStyle, Track, TrackId, TrackTransition, Transform, VideoClip,
 } from "./model.js";
-import { DEFAULT_TRANSFORM } from "./model.js";
+import { DEFAULT_TRANSFORM, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "./model.js";
 import type { TimeTicks } from "./time.js";
 import { clipEnd, findClip, findTrack, sourceTimeAt } from "./query.js";
 import { removeKey, setKey, staticOf, toKeyframed } from "./anim.js";
@@ -54,7 +54,11 @@ export type Op =
   | { type: "key.set"; clipId: ClipId; field: "transform"; at: TimeTicks; value: Transform; ease?: EaseSpec }
   | { type: "key.remove"; clipId: ClipId; field: "transform"; at: TimeTicks }
   /** Convert a field between static and keyframed. */
-  | { type: "key.toggle"; clipId: ClipId; field: "transform"; keyframed: boolean };
+  | { type: "key.toggle"; clipId: ClipId; field: "transform"; keyframed: boolean }
+  /** First-class A/B transition objects on a track (see TrackTransition). */
+  | { type: "transition.add"; trackId: TrackId; transition: TrackTransition }
+  | { type: "transition.remove"; trackId: TrackId; transitionId: string }
+  | { type: "transition.set"; trackId: TrackId; transitionId: string; patch: Partial<TrackTransition> };
 
 export interface AssetPatch {
   name?: string;
@@ -86,6 +90,13 @@ export interface ClipPatch {
   transform?: Clip["transform"];
   transitions?: Clip["transitions"];
   fit?: VideoClip["fit"];
+  /** SceneClip composition-time controls (ignored on other kinds). */
+  speed?: number;
+  loop?: boolean;
+  pingpong?: boolean;
+  /** Scene-local freeze time; null clears the freeze. */
+  freezeAt?: TimeTicks | null;
+  params?: SceneClip["params"];
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -185,6 +196,46 @@ function assertValid(p: Project, op: Op): void {
     }
     case "marker.add": {
       if (!op.marker.id || op.marker.at < 0) throw new Error("marker.add: bad marker");
+      break;
+    }
+    case "transition.add": {
+      const track = p.tracks.find((t) => t.id === op.trackId);
+      if (!track) throw new Error("transition.add: unknown track");
+      const tr = op.transition;
+      if (!tr.id || tr.aId === tr.bId) throw new Error("transition.add: bad ids");
+      const a = track.clips.find((c) => c.id === tr.aId);
+      const b = track.clips.find((c) => c.id === tr.bId);
+      if (!a || !b) throw new Error("transition.add: clips not on track");
+      if (a.start >= b.start) throw new Error("transition.add: aId must precede bId");
+      if (track.transitions?.some((x) => x.id === tr.id || (x.aId === tr.aId && x.bId === tr.bId))) {
+        throw new Error("transition.add: duplicate transition");
+      }
+      if (tr.duration <= 0 || tr.duration > 4 * 90_000) throw new Error("transition.add: duration out of range (0, 4s]");
+      if (!(TRANSITION_TIMINGS as readonly string[]).includes(tr.timing)) throw new Error("transition.add: bad timing");
+      if (!(TRANSITION_PRESENTATIONS as readonly string[]).includes(tr.presentation)) throw new Error("transition.add: bad presentation");
+      break;
+    }
+    case "transition.set": {
+      const track = p.tracks.find((t) => t.id === op.trackId);
+      const tr = track?.transitions?.find((x) => x.id === op.transitionId);
+      if (!tr) throw new Error("transition.set: unknown transition");
+      if (op.patch.duration !== undefined && (op.patch.duration <= 0 || op.patch.duration > 4 * 90_000)) {
+        throw new Error("transition.set: duration out of range (0, 4s]");
+      }
+      if (op.patch.timing && !(TRANSITION_TIMINGS as readonly string[]).includes(op.patch.timing)) throw new Error("transition.set: bad timing");
+      if (op.patch.presentation && !(TRANSITION_PRESENTATIONS as readonly string[]).includes(op.patch.presentation)) throw new Error("transition.set: bad presentation");
+      break;
+    }
+    case "clip.set": {
+      const loc = findClip(p, op.clipId);
+      if (!loc) throw new Error(`clip.set: unknown clip ${op.clipId}`);
+      const c = loc.clip;
+      if (c.kind === "scene") {
+        if (op.patch.speed !== undefined && (op.patch.speed <= 0 || !Number.isFinite(op.patch.speed))) {
+          throw new Error("clip.set: scene speed must be > 0");
+        }
+        if (op.patch.freezeAt !== undefined && op.patch.freezeAt !== null && op.patch.freezeAt < 0) throw new Error("clip.set: freezeAt < 0");
+      }
       break;
     }
     default:
@@ -414,6 +465,34 @@ function applyOne(d: Draft<Project>, op: Op): void {
         if (p.content !== undefined) c.content = p.content;
         if (p.textStyle) Object.assign(c.style, p.textStyle);
       }
+      if (c.kind === "scene") {
+        if (p.speed !== undefined) c.speed = p.speed;
+        if (p.loop !== undefined) c.loop = p.loop;
+        if (p.pingpong !== undefined) c.pingpong = p.pingpong;
+        if (p.freezeAt !== undefined) {
+          if (p.freezeAt === null) delete c.freezeAt;
+          else c.freezeAt = p.freezeAt;
+        }
+        if (p.params !== undefined) c.params = p.params;
+      }
+      break;
+    }
+    case "transition.add": {
+      const t = d.tracks.find((t) => t.id === op.trackId);
+      if (!t) throw new Error("transition.add: unknown track");
+      (t.transitions ??= []).push(op.transition as Draft<TrackTransition>);
+      break;
+    }
+    case "transition.remove": {
+      const t = d.tracks.find((t) => t.id === op.trackId);
+      const i = t?.transitions?.findIndex((x) => x.id === op.transitionId) ?? -1;
+      if (i >= 0) t!.transitions!.splice(i, 1);
+      break;
+    }
+    case "transition.set": {
+      const t = d.tracks.find((t) => t.id === op.trackId);
+      const tr = t?.transitions?.find((x) => x.id === op.transitionId);
+      if (tr) Object.assign(tr, op.patch);
       break;
     }
     case "effect.add": {
@@ -651,6 +730,23 @@ function inverseOf(p: Project, op: Op): Op[] {
       return prev !== undefined
         ? [{ type: "effect.setParam", clipId: op.clipId, effectId: op.effectId, key: op.key, value: prev }]
         : [];
+    }
+    case "transition.add":
+      return [{ type: "transition.remove", trackId: op.trackId, transitionId: op.transition.id }];
+    case "transition.remove": {
+      const t = p.tracks.find((t) => t.id === op.trackId);
+      const tr = t?.transitions?.find((x) => x.id === op.transitionId);
+      return tr ? [{ type: "transition.add", trackId: op.trackId, transition: snapshot(tr) }] : [];
+    }
+    case "transition.set": {
+      const t = p.tracks.find((t) => t.id === op.trackId);
+      const tr = t?.transitions?.find((x) => x.id === op.transitionId);
+      if (!tr) return [];
+      const patch: Partial<TrackTransition> = {};
+      for (const k of Object.keys(op.patch) as (keyof TrackTransition)[]) {
+        if (tr[k] !== undefined) (patch as Record<string, unknown>)[k] = tr[k];
+      }
+      return [{ type: "transition.set", trackId: op.trackId, transitionId: op.transitionId, patch }];
     }
   }
 }

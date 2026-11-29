@@ -89,11 +89,11 @@ is already deterministic without a component lifecycle.
 | P1 capability schema | **Missing.** Property metadata is scattered: transform fields are literals in `model.ts` call sites, effect params are unlabelled `Record<string, number>` in `EFFECT_REGISTRY`, skill params are a second mini-schema (`SkillParam`), tool arg schemas are a third (`ArgSchema`). Three parallel schema vocabularies → the deduplication target. |
 | P2 motion skills | **Partial.** `motion/skills/` has 8 parametric *builders* (kinetic-title, text-reveal, logo-in, parallax, camera-drift, data-bars, bullet-list, particle-burst) + a 15-entry knowledge base. Missing: doctrine as retrievable skill docs + resolver + agent integration. |
 | P3 blueprint + director | **Done.** `MotionDesignBlueprint` IR, `validateBlueprint`, `HeuristicDirector`/`LLMDirector`, orchestrator `startMotion` (plan→validate→execute→critique→revise). |
-| P4 composition runtime | **Partial.** `Scene` + `SceneClip` exist; `sourceIn/out` (trim), `speed` exist on clips. Missing: `loop`, `freeze`, playback-rate on SceneClip, scene-level params, nesting beyond one level. |
-| P5 transition runtime | **Partial.** `TransitionSpec` = edge fades (`fade`, `dip-black`) on clips. Missing: first-class transition objects, timing/presentation split, overlap. |
-| P6 editing SDK | **Partial.** 24 tools exist; op system is exactly the "typed edits + forward/inverse" HyperFrames SDK pattern. Missing: canApply/preview/rollback transaction verbs, setProperty/setKeyframe direct verbs. |
-| P7 linter + critic | **Partial.** `validateEdit` tool + blueprint validator = linter embryo; `critic` exists (structural). Missing: dedicated lint layer with categories, temporal frame evidence. |
-| P8 rendering | **Partial.** `renderAt(t)` headless exists; frame-render export path exists. Missing: chunking, cancellation, instrumentation. |
+| P4 composition runtime | **Done.** `SceneClip` gained `speed`/`loop`/`pingpong`/`freezeAt`/`params`; `sceneTimeAt` maps local→scene time (freeze>rate>loop>clamp); `renderElement` applies `"elementId.propId"` param overrides; Inspector `SceneTimingSection`+`SceneParams`. Nesting beyond one level still deferred. |
+| P5 transition runtime | **Done.** `Track.transitions: TrackTransition[]` — first-class objects `{aId,bId,duration,timing,presentation}`; `transitionProgress` (5 timings incl. spring), 6 presentations; window anchored at `[b.start, b.start+dur)`; compositor `drawFx` (opacity/offsetX/scissor); ops `transition.add/remove/set`; Inspector `ABTransitionSection`. |
+| P6 editing SDK | **Done.** `agent/src/sdk.ts` — `inspectComposition`/`inspectElement`/`getCapabilities`/`canApply`/`setProperty`/`setKeyframe`/`applyTransition`/`batchOperations`/`previewChanges`/`commitChanges`/`rollbackChanges`, all validated + undoable + structured results, on the existing op system. |
+| P7 linter + critic | **Done.** `core/src/lint.ts` — `lintProject` (keyframes/elements/clips categories, severity, clipId scope) exposed as `lint` tool; critique stage merges artistic + lint + frame evidence (`renderFrame` probes clip boundaries + transition midpoints: abrupt_cut/black_frame detection). |
+| P8 rendering | **Done.** `buildFramePlan(chunkFiles)` — mjpeg chunked via ffmpeg `concat:`; `runStreamingPhases` consumes `AsyncIterable<[file,bytes]>`; `ExportSignal`/`ExportCancelledError` cooperative cancel; `ExportStats` instrumentation (render ms/frame, ffmpeg ms, chunks); cancel button in app header. |
 
 ## 2. Integration map
 
@@ -148,9 +148,11 @@ recipes; the 10 new docs are *doctrine*. Different artifacts, one registry.
 | `agent/src/orchestrator.ts` | critique stage resolves `motion-critique` + `scene-continuity` docs for issue framing |
 | `motion/test/skills-docs.test.ts` **new** | resolver scoring, stage filtering, all 10 files parse, no empty sections |
 
-**Explicitly deferred (per spec "Phase 1 + Phase 2 min only"):** P4
-(loop/freeze/params on SceneClip), P5 transition objects, P6 transaction
-verbs, P7 dedicated lint package + frame-evidence critic, P8 chunking.
+**Status update (P4–P8 pass):** all eight phases now implemented — see the
+table above. Still deferred: SceneClip nesting beyond one level (Scene
+elements referencing sub-scenes), `TransitionSeries`-style N-clip chains
+(transitions are pairwise on tracks today), and the vertical-slice
+benchmark run against a real LLM (HeuristicDirector path works headlessly).
 
 ## 4. Dependencies and risks
 

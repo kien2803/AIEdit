@@ -12,6 +12,8 @@
  * Add a property here; never fork a parallel schema for one consumer.
  */
 
+import { TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "./model.js";
+
 export type PropType =
   | "number"
   | "integer"
@@ -19,7 +21,8 @@ export type PropType =
   | "string"
   | "enum"
   | "color"
-  | "ticks";
+  | "ticks"
+  | "object";
 
 /** Named extra validation rules, kept serializable for tool schemas. */
 export type PropRule = "positive" | "nonNegative" | "nonEmpty" | "unitInterval";
@@ -101,6 +104,22 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
   transition: [
     P({ id: "type", type: "enum", label: "Type", default: "fade", options: ["fade", "dip-black"], keyframable: false }),
     P({ id: "duration", type: "ticks", label: "Duration", default: 27000, min: 0, keyframable: false, rules: ["nonNegative"], unit: "ticks" }),
+  ],
+
+  /* First-class A/B track transitions (TrackTransition, P5). */
+  trackTransition: [
+    P({ id: "duration", type: "ticks", label: "Duration", default: 45000, min: 1, max: 360000, keyframable: false, rules: ["positive"], unit: "ticks" }),
+    P({ id: "timing", type: "enum", label: "Timing", default: "ease-in-out", options: [...TRANSITION_TIMINGS], keyframable: false }),
+    P({ id: "presentation", type: "enum", label: "Style", default: "crossfade", options: [...TRANSITION_PRESENTATIONS], keyframable: false }),
+  ],
+
+  /* SceneClip composition-time controls (P4). */
+  sceneClip: [
+    P({ id: "speed", type: "number", label: "Speed", default: 1, min: 0.1, max: 8, step: 0.1, unit: "×", keyframable: false, rules: ["positive"] }),
+    P({ id: "loop", type: "boolean", label: "Loop", default: false, keyframable: false }),
+    P({ id: "pingpong", type: "boolean", label: "Pingpong", default: false, keyframable: false }),
+    P({ id: "freezeAt", type: "ticks", label: "Freeze at", default: 0, min: 0, keyframable: false, rules: ["nonNegative"], unit: "ticks" }),
+    P({ id: "params", type: "object", label: "Param overrides", default: {}, keyframable: false }),
   ],
 
   /* Emitter element particle spec. */
@@ -194,6 +213,9 @@ export function validatePropValue(spec: PropSpec, value: unknown): PropIssue[] {
       if (spec.options && !spec.options.includes(value as string | number)) {
         return bad(`not one of ${spec.options.join("|")}`);
       }
+      break;
+    case "object":
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return bad("expected an object");
       break;
   }
 

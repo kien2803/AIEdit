@@ -13,7 +13,10 @@ export const AI_ALLOWED_OPS: ReadonlySet<string> = new Set([
   "asset.set",
   "track.add", "track.set", "track.reorder",
   "clip.add", "clip.remove", "clip.replace", "clip.move", "clip.trim",
-  "clip.split", "clip.setSpeed", "clip.set",
+  "clip.split", "clip.setSpeed", "clip.set", "clip.slip",
+  "clip.link", "clip.unlink",
+  "marker.add", "marker.remove", "marker.set",
+  "transition.add", "transition.remove", "transition.set",
   "effect.add", "effect.remove", "effect.setParam",
   "scene.upsert",
   "element.add", "element.remove", "element.set",
@@ -58,10 +61,18 @@ function shapeIssue(op: Record<string, unknown>): string | null {
     case "track.reorder": return id("trackId") && Number.isInteger(op["index"]) ? null : "trackId + integer index required";
     case "clip.add": return id("trackId") ? (clipOk ? null : "clip missing id/duration") : "missing trackId";
     case "clip.remove": case "clip.replace": case "clip.move": case "clip.trim":
-    case "clip.split": case "clip.setSpeed": case "clip.set":
+    case "clip.split": case "clip.setSpeed": case "clip.set": case "clip.slip":
     case "effect.add": case "effect.remove": case "effect.setParam":
     case "key.set": case "key.remove": case "key.toggle":
       return id("clipId") ? null : "missing clipId";
+    case "clip.link": case "clip.unlink":
+      return Array.isArray(op["clipIds"]) && (op["clipIds"] as unknown[]).every(isStr) ? null : "missing clipIds";
+    case "marker.add": return isObj(op["marker"]) && isStr((op["marker"] as Record<string, unknown>)["id"]) ? null : "marker must have an id";
+    case "marker.remove": case "marker.set": return id("markerId") ? null : "missing markerId";
+    case "transition.add":
+      return id("trackId") && isObj(op["transition"]) && isStr((op["transition"] as Record<string, unknown>)["id"]) ? null : "missing trackId/transition";
+    case "transition.remove": case "transition.set":
+      return id("trackId") && id("transitionId") ? null : "missing trackId/transitionId";
     case "scene.upsert": case "scene.remove": return id("sceneId") || isObj(op["scene"]) ? null : "missing scene/sceneId";
     case "element.add": case "element.remove": case "element.set": return id("sceneId") ? null : "missing sceneId";
     default: return `unknown op type`;
@@ -94,10 +105,22 @@ function refIssue(project: Project, op: Op, created: { assets: Set<string>; trac
       return null;
     }
     case "clip.remove": case "clip.replace": case "clip.move": case "clip.trim":
-    case "clip.setSpeed": case "clip.set":
+    case "clip.setSpeed": case "clip.set": case "clip.slip":
     case "effect.add": case "effect.remove": case "effect.setParam":
     case "key.set": case "key.remove": case "key.toggle":
       return clipOk(op.clipId) ? null : `unknown clip ${op.clipId}`;
+    case "clip.link": case "clip.unlink":
+      return op.clipIds.every((id) => clipOk(id)) ? null : "unknown clip in clipIds";
+    case "marker.add": case "marker.remove": case "marker.set":
+      return null;
+    case "transition.add": {
+      if (!trackOk(op.trackId)) return `unknown track ${op.trackId}`;
+      if (!clipOk(op.transition.aId)) return `unknown aId ${op.transition.aId}`;
+      if (!clipOk(op.transition.bId)) return `unknown bId ${op.transition.bId}`;
+      return null;
+    }
+    case "transition.remove": case "transition.set":
+      return trackOk(op.trackId) ? null : `unknown track ${op.trackId}`;
     case "scene.upsert": created.scenes.add(op.scene.id); return null;
     case "scene.remove": return sceneOk(op.sceneId) ? null : `unknown scene ${op.sceneId}`;
     case "element.add": case "element.remove": case "element.set":

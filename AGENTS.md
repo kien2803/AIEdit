@@ -51,7 +51,9 @@ Timeline-based video editor foundation, built to become an AI-native editor late
   (linear/hold/bezier/spring) via `key.set/remove/toggle` ops; `timeRemap`
   overrides `speed` in `sourceTimeAt`; `SceneClip` references `project.scenes`
   (must exist before clip.add); `AdjustmentClip` folds into the compositor's
-  post pass; `transitions` = edge fades. Migration in `core/src/migrate.ts`.
+  post pass; clip-level `transition` = edge fade, `Track.transitions` =
+  first-class A/B objects `{aId,bId,duration,timing,presentation}` (window
+  anchored at incoming clip start). Migration in `core/src/migrate.ts`.
 - `applyOps` validates/computes inverses against the evolving batch state —
   ops may depend on earlier ops in the same batch.
 - Export has two paths: filter-graph (pure footage) and frame-render

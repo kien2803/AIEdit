@@ -9,7 +9,7 @@ import {
   expandLinked, rollEditOps, slideEditOps, slipEditOps,
 } from "@aiedit/core";
 import { PreviewPlayer } from "@aiedit/engine";
-import { buildExportPlan, buildFramePlan, needsFrameRender, WasmRunner } from "@aiedit/export";
+import { buildExportPlan, buildFramePlan, needsFrameRender, WasmRunner, ExportCancelledError, type ExportSignal } from "@aiedit/export";
 import { captureTemplate, deserializeTemplate, instantiateTemplate, serializeTemplate, type ParamValues, type Template } from "@aiedit/template";
 import {
   deleteMedia, getMedia, getPeaks, getThumb, listMediaIds, putMedia, putPeaks, putThumb,
@@ -46,6 +46,10 @@ interface EditorState {
   analysis: Record<AssetId, AssetAnalysis>;
   /** 0..1 while exporting, null when idle. */
   exportProgress: number | null;
+  /** set true to abort a running export cooperatively (P8). */
+  exportCancel: boolean;
+  /** last export's instrumentation — honest perf numbers, not guesses. */
+  exportStats: ExportStats | null;
   /** Pending AI/rule-based proposals awaiting review. */
   proposals: Proposal[];
   /** Agent workspace: current mode + live run (snapshot updated per event). */
@@ -135,9 +139,21 @@ interface EditorState {
   restoreSession(): Promise<void>;
   exportSession(): void;
   exportVideo(): Promise<void>;
+  cancelExport(): void;
 }
 
 let clipboard: import("@aiedit/core").Clip[] = [];
+
+/** Measured export instrumentation (P8). */
+export interface ExportStats {
+  framesRendered: number;
+  /** mean compositor+capture ms per frame */
+  avgRenderMs: number;
+  chunkCount: number;
+  ffmpegMs: number;
+  totalMs: number;
+  cancelled: boolean;
+}
 
 const AUTOSAVE_KEY = "aiedit.autosave.v1";
 const MEMORY_KEY = "aiedit.creative-memory.v1";
@@ -284,6 +300,8 @@ export const useEditor = create<EditorState>((set, get) => {
     missingAssets: [],
     analysis: {},
     exportProgress: null,
+    exportCancel: false,
+    exportStats: null,
     templates: loadTemplates(),
     proposals: [],
     agentMode: "manual" as const,
@@ -1320,6 +1338,8 @@ export const useEditor = create<EditorState>((set, get) => {
       downloadBlob(blob, `session-${Date.now()}.jsonl`);
     },
 
+    cancelExport: () => set({ exportCancel: true }),
+
     exportVideo: async () => {
       const s = get();
       if (s.exportProgress !== null) return;
@@ -1513,68 +1533,97 @@ function renderTextPng(
 }
 
 
-/** Frame-render export: compositor renders every frame → mjpeg → ffmpeg. */
+/**
+ * Frame-render export (P8): compositor renders frames in ~3s chunks → each
+ * chunk streams straight into the ffmpeg FS (concat: protocol in the plan) →
+ * encode/mux phases. Peak JS memory = one chunk, not the whole film.
+ * Cooperative cancellation via state.exportCancel; instrumentation lands in
+ * state.exportStats (measured, not guessed).
+ */
 async function exportFrameRender(
   get: () => EditorState,
   set: (partial: Partial<EditorState>) => void,
 ): Promise<void> {
   const project = get().project;
-  set({ exportProgress: 0 });
-  const plan = buildFramePlan(project);
+  set({ exportProgress: 0, exportCancel: false });
+  const plan = buildFramePlan(project, { chunkFrames: 90 });
   const frameTicks = Math.round(90_000 / plan.fps);
+  const signal: ExportSignal = { get cancelled() { return get().exportCancel; } };
 
   // offscreen player — DOM elements still work (media pool needs DOM)
   const cnv = document.createElement("canvas");
   const dpr = window.devicePixelRatio || 1;
   cnv.width = plan.width;
   cnv.height = plan.height;
-  // CSS size / dpr so the backing store stays exactly plan.width×plan.height
   cnv.style.cssText = `position:fixed;left:-9999px;top:0;width:${plan.width / dpr}px;height:${plan.height / dpr}px`;
   document.body.appendChild(cnv);
   const player = new PreviewPlayer(cnv, project);
-  try {
-    // 1. render frames → concatenated jpeg stream
-    const chunks: Uint8Array[] = [];
-    for (let f = 0; f < plan.frameCount; f++) {
-      player.renderAt(f * frameTicks);
-      await player.waitForMediaReady(2500);
-      const dataUrl = cnv.toDataURL("image/jpeg", 0.9);
-      const b64 = dataUrl.split(",")[1]!;
-      const bin = atob(b64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      chunks.push(bytes);
-      set({ exportProgress: (f / plan.frameCount) * 0.6 });
-      if (f % 10 === 0) await new Promise((r) => setTimeout(r, 0)); // yield to UI
-    }
-    const total = chunks.reduce((n, c) => n + c.length, 0);
-    const mjpeg = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { mjpeg.set(c, off); off += c.length; }
+  const t0 = performance.now();
+  let renderMs = 0;
+  let framesRendered = 0;
 
-    // 2. input files for the audio pass
-    const files: Record<string, Uint8Array> = { "frames.mjpeg": mjpeg };
+  const stream = (async function* (): AsyncGenerator<readonly [string, Uint8Array]> {
+    for (let ci = 0; ci < plan.chunkFiles.length; ci++) {
+      const parts: Uint8Array[] = [];
+      const from = ci * plan.chunkFrames;
+      const to = Math.min(plan.frameCount, from + plan.chunkFrames);
+      for (let f = from; f < to; f++) {
+        if (get().exportCancel) throw new ExportCancelledError();
+        const r0 = performance.now();
+        player.renderAt(f * frameTicks);
+        await player.waitForMediaReady(2500);
+        const b64 = cnv.toDataURL("image/jpeg", 0.9).split(",")[1]!;
+        renderMs += performance.now() - r0;
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        parts.push(bytes);
+        framesRendered++;
+        set({ exportProgress: (f / plan.frameCount) * 0.6 });
+        if (f % 10 === 0) await new Promise((r) => setTimeout(r, 0)); // yield to UI
+      }
+      const total = parts.reduce((n, c) => n + c.length, 0);
+      const bytes = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) { bytes.set(p, off); off += p.length; }
+      yield [plan.chunkFiles[ci]!, bytes] as const;
+    }
+  })();
+
+  try {
+    const files: Record<string, Uint8Array> = {};
     for (const inp of plan.inputs) {
       if (inp.assetId) {
         const url = project.assets[inp.assetId]!.sourceUrl;
         files[inp.file] = new Uint8Array(await (await fetch(url)).arrayBuffer());
       }
     }
-
-    // 3. run phases
     const argvs = [plan.videoArgv, ...(plan.audioArgv ? [plan.audioArgv] : []), plan.muxArgv];
     const phases = argvs.map((_, i) => (f: number) =>
       set({ exportProgress: 0.6 + ((i + f) / argvs.length) * 0.4 }));
     const runner = new WasmRunner();
-    const out = await runner.runPhases(argvs, files, plan.outFile, phases);
+    const ffmpegStart = performance.now();
+    const out = await runner.runStreamingPhases(argvs, files, stream, plan.outFile, phases, signal);
+    const ffmpegMs = performance.now() - ffmpegStart;
+    const stats: ExportStats = {
+      framesRendered, avgRenderMs: framesRendered ? +(renderMs / framesRendered).toFixed(1) : 0,
+      chunkCount: plan.chunkFiles.length, ffmpegMs: Math.round(ffmpegMs),
+      totalMs: Math.round(performance.now() - t0), cancelled: false,
+    };
+    set({ exportStats: stats });
+    console.info("[export]", stats);
     downloadBlob(new Blob([out as never], { type: "video/mp4" }), `aiedit-${Date.now()}.mp4`);
   } catch (e) {
-    console.error("frame export failed", e);
-    alert(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+    if (e instanceof ExportCancelledError) {
+      set({ exportStats: { framesRendered, avgRenderMs: 0, chunkCount: plan.chunkFiles.length, ffmpegMs: 0, totalMs: Math.round(performance.now() - t0), cancelled: true } });
+    } else {
+      console.error("frame export failed", e);
+      alert(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   } finally {
     player.dispose();
     cnv.remove();
-    set({ exportProgress: null });
+    set({ exportProgress: null, exportCancel: false });
   }
 }
 

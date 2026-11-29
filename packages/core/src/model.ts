@@ -55,6 +55,66 @@ export interface Track {
   clips: Clip[];
   muted: boolean;
   locked: boolean;
+  /** A/B transitions between adjacent clips — first-class timeline objects. */
+  transitions?: TrackTransition[];
+}
+
+/**
+ * A transition occupies the window AFTER the cut point between two clips:
+ * during [b.start, b.start + duration) the outgoing clip holds (its last
+ * frame for footage, or clamped scene time for scenes) while the incoming
+ * clip plays on top, blended by `presentation` shaped by `timing`.
+ * Clip timing never changes — the transition borrows the outgoing tail.
+ */
+export interface TrackTransition {
+  id: string;
+  /** outgoing clip (earlier on the track). */
+  aId: ClipId;
+  /** incoming clip (later on the track); blend starts at bId.start. */
+  bId: ClipId;
+  duration: TimeTicks;
+  /** progress curve of the blend. */
+  timing: "linear" | "ease-in" | "ease-out" | "ease-in-out" | "spring";
+  /** visual recipe — shares timing semantics across presentations. */
+  presentation: "crossfade" | "dip-black" | "slide-left" | "slide-right" | "wipe-left" | "wipe-right";
+}
+
+export const TRANSITION_TIMINGS = ["linear", "ease-in", "ease-out", "ease-in-out", "spring"] as const;
+export const TRANSITION_PRESENTATIONS = ["crossfade", "dip-black", "slide-left", "slide-right", "wipe-left", "wipe-right"] as const;
+
+/** Progress 0..1 shaped by the transition timing curve. */
+export function transitionProgress(timing: TrackTransition["timing"], p: number): number {
+  const x = Math.max(0, Math.min(1, p));
+  if (x >= 1) return 1; // every timing fully lands at the end of the window
+  switch (timing) {
+    case "linear": return x;
+    case "ease-in": return x * x * x;
+    case "ease-out": return 1 - Math.pow(1 - x, 3);
+    case "ease-in-out": return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    case "spring": {
+      // damped spring settling at 1 — overshoot allowed for style
+      const s = 1 - Math.exp(-6 * x) * Math.cos(9 * x);
+      return s;
+    }
+  }
+}
+
+/** Scene-local time for a SceneClip at timeline time t — freeze/rate/loop/pingpong. */
+export function sceneTimeAt(clip: SceneClip, t: TimeTicks, sceneDuration: TimeTicks): TimeTicks {
+  if (clip.freezeAt !== undefined) return Math.max(0, clip.freezeAt);
+  const rate = clip.speed ?? 1;
+  let local = Math.round((t - clip.start) * rate);
+  if (clip.loop && sceneDuration > 0 && local >= sceneDuration) {
+    const cycle = Math.floor(local / sceneDuration);
+    const pos = local - cycle * sceneDuration;
+    local = clip.pingpong && cycle % 2 === 1 ? sceneDuration - 1 - pos : pos;
+  }
+  return Math.max(0, Math.min(Math.max(0, sceneDuration - 1), local));
+}
+
+/** Scene-level param overrides effective for one element of a clip's scene. */
+export function sceneParamFor(clip: SceneClip, elementId: string, propId: string): number | string | undefined {
+  return clip.params?.[`${elementId}.${propId}`];
 }
 
 export type SceneId = string;
@@ -120,6 +180,20 @@ export interface TextClip extends ClipBase {
 export interface SceneClip extends ClipBase {
   kind: "scene";
   sceneId: SceneId;
+  /** Scene-time playback rate (default 1; positive only). */
+  speed?: number;
+  /** Loop scene content when the clip outlives the scene duration. */
+  loop?: boolean;
+  /** Loop alternates direction each cycle (requires loop). */
+  pingpong?: boolean;
+  /** Freeze the scene at this scene-local time — time stops advancing. */
+  freezeAt?: TimeTicks;
+  /**
+   * Scene-level parameter overrides: "elementId.propId" -> value.
+   * Keys must resolve to a real element and a schema-known prop
+   * (transform field, w/h/cornerRadius, fill, fontSize, color).
+   */
+  params?: Record<string, number | string>;
 }
 
 /** Applies its effects to everything rendered below it in the stack. */

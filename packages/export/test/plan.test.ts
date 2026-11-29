@@ -3,7 +3,7 @@ import {
   applyOps, createProject, createTrack, makeAudioClip, makeVideoClip,
   makeTextClip, sec, type MediaAsset, type Project,
 } from "@aiedit/core";
-import { buildExportPlan } from "../src/plan.js";
+import { buildExportPlan, buildFramePlan, needsFrameRender } from "../src/plan.js";
 
 function proj(clips: Parameters<typeof makeVideoClip>[0][], kind: "video" | "audio" | "text" = "video"): Project {
   const p = createProject({ width: 1280, height: 720, fps: { num: 30, den: 1 } });
@@ -71,5 +71,31 @@ describe("buildExportPlan", () => {
     expect(plan.inputs[0]!.textClipId).toBe("tx1");
     expect(plan.argv.join(" ")).toContain("-loop 1");
     expect(plan.filterComplex).toContain("between(t,1,4)");
+  });
+});
+
+describe("buildFramePlan (P8)", () => {
+  const frameProject = () => proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(10) }]);
+
+  it("unchunked: single frames.mjpeg input", () => {
+    const plan = buildFramePlan(frameProject());
+    expect(plan.chunkFiles).toHaveLength(0);
+    expect(plan.videoArgv.join(" ")).toContain("-i frames.mjpeg");
+    expect(plan.frameCount).toBe(300);
+  });
+
+  it("chunked: concat-protocol input + named chunk files", () => {
+    const plan = buildFramePlan(frameProject(), { chunkFrames: 90 });
+    expect(plan.chunkFiles).toHaveLength(4); // 300 frames / 90
+    expect(plan.chunkFiles[0]).toBe("chunk000.mjpeg");
+    const argv = plan.videoArgv.join(" ");
+    expect(argv).toContain("-i concat:chunk000.mjpeg|chunk001.mjpeg|chunk002.mjpeg|chunk003.mjpeg");
+    expect(argv).toContain("image2pipe");
+  });
+
+  it("track transitions force the frame-render path", () => {
+    const p = frameProject();
+    p.tracks[0]!.transitions = [{ id: "tr1", aId: "x", bId: "y", duration: sec(1), timing: "linear", presentation: "crossfade" }];
+    expect(needsFrameRender(p)).toBe(true);
   });
 });

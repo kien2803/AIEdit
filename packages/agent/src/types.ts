@@ -45,7 +45,9 @@ export interface ReviewIssue {
     | "semantic"
     // artistic critic categories (motion runs)
     | "composition" | "hierarchy" | "typography" | "smoothness"
-    | "timing" | "easing" | "transition" | "consistency" | "color" | "intent";
+    | "timing" | "easing" | "transition" | "consistency" | "color" | "intent"
+    // technical linter (P7)
+    | "lint";
   severity: "warn" | "error";
   message: string;
   at?: TimeTicks;

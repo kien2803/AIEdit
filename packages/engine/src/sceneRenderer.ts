@@ -13,6 +13,11 @@ export interface SceneRenderer {
 
 export interface SceneRenderContext {
   project: Project;
+  /**
+   * Per-instance element overrides from the owning SceneClip (`params`),
+   * keyed "elementId.propId" — reusable scene instances with local values (P4).
+   */
+  params?: Record<string, number | string> | undefined;
   /** Resolve a media element for a footage element (keyed per element). */
   mediaFor(key: string, assetId: string): { el?: HTMLVideoElement | HTMLImageElement } | undefined;
   syncMedia(el: HTMLVideoElement | HTMLImageElement, sourceTicks: TimeTicks, playing: boolean, rate: number): void;
@@ -33,7 +38,21 @@ export class CanvasSceneRenderer implements SceneRenderer {
   private renderElement(el: SceneElement, t: TimeTicks, ctx2d: CanvasRenderingContext2D, ctx: SceneRenderContext): void {
     if (!el.enabled || t < el.start || t >= el.end) return;
     const local = t - el.start;
-    const tr = sample(el.transform, local);
+    // Scene-clip param overrides ("elementId.propId") sit on top of keyframes.
+    const pv = (prop: string): number | string | undefined => ctx.params?.[`${el.id}.${prop}`];
+    const num = (prop: string, fallback: number): number => {
+      const v = pv(prop);
+      return typeof v === "number" ? v : fallback;
+    };
+    const str = (prop: string, fallback: string): string => {
+      const v = pv(prop);
+      return typeof v === "string" ? v : fallback;
+    };
+    const tr = { ...sample(el.transform, local) };
+    for (const k of ["x", "y", "scaleX", "scaleY", "rotation", "opacity"] as const) {
+      const v = pv(k);
+      if (typeof v === "number") tr[k] = v;
+    }
     ctx2d.save();
     ctx2d.translate(tr.x, tr.y);
     ctx2d.rotate(tr.rotation);
@@ -42,33 +61,35 @@ export class CanvasSceneRenderer implements SceneRenderer {
 
     switch (el.kind) {
       case "shape": {
-        ctx2d.fillStyle = el.fill;
+        const w = num("w", el.w), h = num("h", el.h), r = num("cornerRadius", el.cornerRadius ?? 0);
+        ctx2d.fillStyle = str("fill", el.fill);
         if (el.shape === "rect") {
-          const r = el.cornerRadius ?? 0;
           if (r > 0) {
             ctx2d.beginPath();
-            ctx2d.roundRect(-el.w / 2, -el.h / 2, el.w, el.h, r);
+            ctx2d.roundRect(-w / 2, -h / 2, w, h, r);
             ctx2d.fill();
           } else {
-            ctx2d.fillRect(-el.w / 2, -el.h / 2, el.w, el.h);
+            ctx2d.fillRect(-w / 2, -h / 2, w, h);
           }
         } else {
           ctx2d.beginPath();
-          ctx2d.ellipse(0, 0, el.w / 2, el.h / 2, 0, 0, Math.PI * 2);
+          ctx2d.ellipse(0, 0, w / 2, h / 2, 0, 0, Math.PI * 2);
           ctx2d.fill();
         }
         break;
       }
       case "text": {
-        ctx2d.fillStyle = el.style.color;
-        ctx2d.font = `${el.style.fontSize}px ${el.style.fontFamily}`;
+        const fontSize = num("fontSize", el.style.fontSize);
+        const content = str("content", el.content);
+        ctx2d.fillStyle = str("color", el.style.color);
+        ctx2d.font = `${fontSize}px ${el.style.fontFamily}`;
         ctx2d.textBaseline = "middle";
         if (!el.animators?.length) {
           ctx2d.textAlign = el.style.align;
-          ctx2d.fillText(el.content, 0, 0);
+          ctx2d.fillText(content, 0, 0);
         } else {
           // per-char animators: chars fade/slide in over [range0, range1] of element duration
-          const chars = [...el.content];
+          const chars = [...content];
           const n = chars.length;
           ctx2d.textAlign = "center";
           const widths = chars.map((c) => ctx2d.measureText(c).width);
@@ -79,7 +100,7 @@ export class CanvasSceneRenderer implements SceneRenderer {
           for (let i = 0; i < n; i++) {
             let alpha = 1, dx = 0, dy = 0, rot = 0, sc = 1;
             for (const an of el.animators) {
-              const units = an.selector === "chars" ? n : el.content.split(/\s+/).length;
+              const units = an.selector === "chars" ? n : content.split(/\s+/).length;
               const u = units <= 1 ? 0 : i / (units - 1);
               const span = (an.range[1] - an.range[0]) || 1e-6;
               const p = Math.max(0, Math.min(1, (nt - (an.range[0] + u * span * 0.75)) / (span * 0.25)));

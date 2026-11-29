@@ -1,10 +1,10 @@
-import type { AdjustmentClip, AudioClip, Clip, FootageElement, MediaAsset, Project, Scene, SceneClip, SceneElement, VideoClip } from "@aiedit/core";
-import { clipEnd, sourceTimeAt, ticks, timelineEnd, findElementIn } from "@aiedit/core";
+import type { AdjustmentClip, AudioClip, Clip, FootageElement, MediaAsset, Project, Scene, SceneClip, SceneElement, Track, VideoClip } from "@aiedit/core";
+import { clipEnd, sceneTimeAt, sourceTimeAt, ticks, timelineEnd, transitionProgress, findElementIn } from "@aiedit/core";
 import type { TimeTicks } from "@aiedit/core";
 import { PlaybackClock } from "./clock.js";
 import { Compositor } from "./compositor.js";
 import { MediaPool } from "./mediaPool.js";
-import { activeClipsAt } from "./resolve.js";
+import { activeClipsAt, transitionAt } from "./resolve.js";
 import { CanvasSceneRenderer, type SceneRenderContext } from "./sceneRenderer.js";
 import { uniformsFor, NEUTRAL_UNIFORMS } from "./effects.js";
 
@@ -136,31 +136,35 @@ export class PreviewPlayer {
     // Draw order: tracks[0] is topmost -> draw last. Visual kinds only.
     const visual = active.filter(({ clip }) => clip.kind !== "audio" && clip.kind !== "adjustment");
     for (let i = visual.length - 1; i >= 0; i--) {
-      const { clip } = visual[i]!;
+      const { clip, track } = visual[i]!;
       activeIds.add(clip.id);
       const handle = this.pool.ensure(clip);
       if (!handle) continue;
+      const td = this.transitionDraw(track, clip, t);
+      const fade = this.transitionFade(clip, t) * td.opacity;
 
       if (clip.kind === "text") {
         const cnv = this.renderText(clip);
-        this.compositor.drawClip(clip, handle, cnv, cnv.width, cnv.height, t, this.transitionFade(clip, t));
+        this.compositor.drawClip(clip, handle, cnv, cnv.width, cnv.height, t, fade, td.fx);
       } else if (clip.kind === "scene") {
         const scene = p.scenes[clip.sceneId];
         if (!scene || !handle.canvas) continue;
-        this.syncSceneFootage(scene, t - clip.start, clip.id, activeIds);
-        this.renderSceneCanvas(handle.canvas, scene, t - clip.start);
-        this.compositor.drawClip(clip, handle, handle.canvas, p.settings.width, p.settings.height, t, this.transitionFade(clip, t));
+        // Composition time: freeze > rate > loop/pingpong > clamp (P4).
+        const sceneT = sceneTimeAt(clip, t, scene.duration);
+        this.syncSceneFootage(scene, sceneT, clip.id, activeIds);
+        this.renderSceneCanvas(handle.canvas, scene, sceneT, clip.params);
+        this.compositor.drawClip(clip, handle, handle.canvas, p.settings.width, p.settings.height, t, fade, td.fx);
       } else if (clip.kind === "video") {
         const el = handle.el;
         if (!el) continue;
         if (el instanceof HTMLImageElement) {
           if (el.complete && el.naturalWidth) {
-            this.compositor.drawClip(clip, handle, el, el.naturalWidth, el.naturalHeight, t, this.transitionFade(clip, t));
+            this.compositor.drawClip(clip, handle, el, el.naturalWidth, el.naturalHeight, t, fade, td.fx);
           }
         } else {
           this.syncElement(el, clip, t);
           if (el.readyState >= 2) {
-            this.compositor.drawClip(clip, handle, el, el.videoWidth || 16, el.videoHeight || 9, t, this.transitionFade(clip, t));
+            this.compositor.drawClip(clip, handle, el, el.videoWidth || 16, el.videoHeight || 9, t, fade, td.fx);
           }
         }
       }
@@ -187,6 +191,44 @@ export class PreviewPlayer {
     this.compositor.finishScene(post);
 
     this.pool.retain(activeIds);
+  }
+
+  /**
+   * Per-clip transition draw modifiers (P5 first-class TrackTransition).
+   * Incoming clip (bId side): fades in / slides / wipes across the window.
+   * Outgoing tail-held clip (aId side): dip-black fades it out during the
+   * first half of the window; other presentations draw it underneath.
+   */
+  private transitionDraw(track: Track, clip: Clip, t: TimeTicks): {
+    opacity: number;
+    fx?: { offsetX?: number; scissor?: { x: number; y: number; w: number; h: number } };
+  } {
+    let opacity = 1;
+    const fx: { offsetX?: number; scissor?: { x: number; y: number; w: number; h: number } } = {};
+    const { width: W, height: H } = this.project.settings;
+
+    const inc = transitionAt(track, clip, t);
+    if (inc) {
+      const p = transitionProgress(inc.tr.timing, inc.p);
+      switch (inc.tr.presentation) {
+        case "crossfade": opacity *= p; break;
+        case "dip-black": opacity *= Math.max(0, p * 2 - 1); break;
+        case "slide-left": fx.offsetX = (1 - p) * W; break;
+        case "slide-right": fx.offsetX = -(1 - p) * W; break;
+        case "wipe-left": fx.scissor = { x: 0, y: 0, w: p * W, h: H }; break;
+        case "wipe-right": fx.scissor = { x: (1 - p) * W, y: 0, w: p * W, h: H }; break;
+      }
+    }
+
+    const out = track.transitions?.find((x) => x.aId === clip.id);
+    if (out && out.presentation === "dip-black") {
+      const b = track.clips.find((c) => c.id === out.bId);
+      if (b && t >= b.start && t < b.start + out.duration) {
+        const p = transitionProgress(out.timing, (t - b.start) / out.duration);
+        opacity *= Math.max(0, 1 - 2 * p);
+      }
+    }
+    return { opacity, fx };
   }
 
   /** Fade multiplier from edge transitions (fade / dip-black ≈ opacity ramp). */
@@ -218,13 +260,14 @@ export class PreviewPlayer {
     walk(scene.elements);
   }
 
-  private renderSceneCanvas(cnv: HTMLCanvasElement, scene: Scene, sceneT: TimeTicks): void {
+  private renderSceneCanvas(cnv: HTMLCanvasElement, scene: Scene, sceneT: TimeTicks, params?: SceneClip["params"]): void {
     const { width: W, height: H } = this.project.settings;
     if (cnv.width !== W || cnv.height !== H) { cnv.width = W; cnv.height = H; }
     const ctx = cnv.getContext("2d")!;
     ctx.clearRect(0, 0, W, H);
     const sctx: SceneRenderContext = {
       project: this.project,
+      params,
       mediaFor: (key, assetId) => this.pool.ensureKey(`${scene.id}:${key}`, assetId),
       syncMedia: (el, src) => { if (el instanceof HTMLVideoElement) this.syncRaw(el, src, 0); },
     };

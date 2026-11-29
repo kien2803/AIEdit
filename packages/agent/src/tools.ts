@@ -1,5 +1,6 @@
 import {
-  capabilitySummary, clampTrimDelta, createTrack, findClip, makeAudioClip, makeTextClip, makeVideoClip,
+  capabilitySummary, clampTrimDelta, createTrack, findClip, lintProject, lintSummary,
+  makeAudioClip, makeTextClip, makeVideoClip,
   propsForTarget, resolvePlacement, timelineEnd, ticks, validateOps,
   type AssetId, type Op, type Project, type TimeTicks, type Track,
 } from "@aiedit/core";
@@ -10,6 +11,7 @@ import {
   getSkillDoc, listSkillDocs, resolveSkills,
 } from "@aiedit/motion";
 import type { AgentContext, AgentMode, ArgSchema, ToolDef, ToolResult } from "./types.js";
+import { sdkTools } from "./sdk.js";
 
 // ---------------------------------------------------------------------------
 // arg validation (minimal JSON-schema-lite)
@@ -50,7 +52,7 @@ export function validateArgs(
 }
 
 const ok = (summary: string, data?: unknown): ToolResult => ({ ok: true, summary, ...(data !== undefined ? { data } : {}) });
-const fail = (summary: string): ToolResult => ({ ok: false, summary });
+const fail = (summary: string, data?: unknown): ToolResult => ({ ok: false, summary, ...(data !== undefined ? { data } : {}) });
 
 const T = (s: ArgSchema["type"], extra: Partial<ArgSchema> = {}): ArgSchema => ({ type: s, ...extra });
 const REQ = (s: ArgSchema["type"], extra: Partial<ArgSchema> = {}): ArgSchema => ({ type: s, required: true, ...extra });
@@ -457,6 +459,22 @@ export function buildToolRegistry(): Map<string, ToolDef> {
   });
 
   tools.push({
+    name: "lint_timeline",
+    description: "Technical linter (P7): schema violations, keyframe issues, timing errors, unsupported props/params, scene overflow, track conflicts — timestamped, per category.",
+    permission: "read",
+    args: { clipId: T("string", { description: "scope to one clip" }) },
+    run: async (ctx, a) => {
+      const issues = lintProject(ctx.getProject(), { knownEffects: ENGINE_CAPABILITIES.effectTypes });
+      const scoped = a["clipId"] ? issues.filter((i) => i.clipId === a["clipId"]) : issues;
+      const summary = lintSummary(scoped);
+      const total = scoped.length;
+      return total
+        ? fail(`${total} lint issue(s)`, { issues: scoped.slice(0, 40), summary })
+        : ok("lint clean", { summary });
+    },
+  });
+
+  tools.push({
     name: "inspect_audio",
     description: "Audio review: kept silence inside clips, gain>1 clipping risk, mute states.",
     permission: "read",
@@ -611,6 +629,9 @@ export function buildToolRegistry(): Map<string, ToolDef> {
       });
     },
   });
+
+  // ============================== SDK (P6) ==============================
+  tools.push(...sdkTools());
 
   // per-run execution history lives in AgentRun.toolCalls (orchestrator-owned)
   return new Map(tools.map((t) => [t.name, t]));

@@ -1,5 +1,5 @@
-import { newId, ticks, validateOps, type Op, type TimeTicks } from "@aiedit/core";
-import { blueprintToOps, critiqueMotion, planMotionRevision, resolveSkills, validateBlueprint } from "@aiedit/motion";
+import { clipEnd, lintProject, newId, ticks, validateOps, type Op, type TimeTicks } from "@aiedit/core";
+import { blueprintToOps, critiqueMotion, planMotionRevision, resolveSkills, validateBlueprint, ENGINE_CAPABILITIES } from "@aiedit/motion";
 import type { DirectorDeps, MotionDirector } from "./director.js";
 import { planToOps } from "./compile.js";
 import type { EditPlanner } from "./planner.js";
@@ -296,15 +296,66 @@ export class Orchestrator {
           palette: blueprint.palette,
         });
         const issues = critique.issues;
-        run.review = {
-          ok: critique.ok,
-          issues: issues.map((i) => ({
+
+        // ---------- TECHNICAL LINT (P7) ----------
+        const lintIssues = lintProject(ctx.getProject(), { knownEffects: ENGINE_CAPABILITIES.effectTypes })
+          .filter((i) => !i.clipId || sceneClipIds(ctx.getProject(), compiled.sceneIds).has(i.clipId));
+
+        // ---------- FRAME EVIDENCE (P7 critic) ----------
+        // Boundary + transition-window pixels — the critic's temporal evidence.
+        let renderedFrames = critique.inspected.renderedFrames;
+        const frameIssues: { kind: "black_frame" | "abrupt_cut" | "transition"; severity: "warn" | "error"; message: string; at: TimeTicks }[] = [];
+        if (ctx.renderFrame) {
+          const ids = sceneClipIds(ctx.getProject(), compiled.sceneIds);
+          for (const track of ctx.getProject().tracks) {
+            for (const c of track.clips) {
+              if (!ids.has(c.id)) continue;
+              for (const at of [c.start, clipEnd(c)]) {
+                if (at <= 2) continue;
+                const before = await ctx.renderFrame((at - 2) as TimeTicks).catch(() => null);
+                const after = await ctx.renderFrame((at + 2) as TimeTicks).catch(() => null);
+                if (!before || !after) continue;
+                renderedFrames += 2;
+                if (Math.abs(after.luma - before.luma) > 0.45) {
+                  frameIssues.push({ kind: "abrupt_cut", severity: "warn", at, message: `hard visual jump at ${ticks.toSeconds(at).toFixed(2)}s (luma ${before.luma.toFixed(2)}→${after.luma.toFixed(2)})` });
+                }
+                if (after.luma < 0.015 && before.luma > 0.05) {
+                  frameIssues.push({ kind: "black_frame", severity: "warn", at, message: `drops to black at ${ticks.toSeconds(at).toFixed(2)}s` });
+                }
+              }
+            }
+            for (const tr of track.transitions ?? []) {
+              const b = track.clips.find((c) => c.id === tr.bId);
+              if (!b || !ids.has(b.id)) continue;
+              const mid = (b.start + Math.round(tr.duration / 2)) as TimeTicks;
+              const f = await ctx.renderFrame(mid).catch(() => null);
+              if (!f) continue;
+              renderedFrames++;
+              // dip-black intentionally passes through black — don't flag it
+              if (f.luma < 0.015 && tr.presentation !== "dip-black") {
+                frameIssues.push({ kind: "transition", severity: "warn", at: mid, message: `${tr.presentation} transition renders near-black at midpoint ${ticks.toSeconds(mid).toFixed(2)}s` });
+              }
+            }
+          }
+        }
+
+        const reviewIssues = [
+          ...issues.map((i) => ({
             kind: i.category, severity: i.severity, message: i.message,
             ...(i.at !== undefined ? { at: i.at } : {}),
             fixable: i.autoFixable,
           })),
+          ...lintIssues.map((i) => ({
+            kind: "lint" as const, severity: i.severity, message: `[${i.category}] ${i.message}`,
+            ...(i.at !== undefined ? { at: i.at } : {}),
+          })),
+          ...frameIssues.map((i) => ({ ...i, fixable: false })),
+        ];
+        run.review = {
+          ok: critique.ok && !lintIssues.some((i) => i.severity === "error") && !frameIssues.some((i) => i.severity === "error"),
+          issues: reviewIssues,
           inspected: {
-            timeline: true, renderedFrames: critique.inspected.renderedFrames,
+            timeline: true, renderedFrames,
             audioEvents: false, visionFrames: 0, outputAudio: false,
           },
         };
@@ -343,6 +394,18 @@ export class Orchestrator {
       return finish(msg === "cancelled" ? "cancelled" : "failed", msg === "cancelled" ? undefined : msg);
     }
   }
+}
+
+/** Clip ids of the scene clips this motion run placed on the timeline. */
+function sceneClipIds(p: import("@aiedit/core").Project, sceneIds: string[]): Set<string> {
+  const want = new Set(sceneIds);
+  const out = new Set<string>();
+  for (const t of p.tracks) {
+    for (const c of t.clips) {
+      if (c.kind === "scene" && want.has(c.sceneId)) out.add(c.id);
+    }
+  }
+  return out;
 }
 
 /**

@@ -11,3 +11,4 @@ export * from "./edit.js";
 export * from "./migrate.js";
 export * from "./validate.js";
 export * from "./schema.js";
+export * from "./lint.js";

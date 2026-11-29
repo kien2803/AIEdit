@@ -74,6 +74,7 @@ export function App(): React.ReactElement {
   const exportSession = useEditor((s) => s.exportSession);
   const exportVideo = useEditor((s) => s.exportVideo);
   const exportProgress = useEditor((s) => s.exportProgress);
+  const cancelExport = useEditor((s) => s.cancelExport);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
 
@@ -112,6 +113,9 @@ export function App(): React.ReactElement {
         <button className="btn-primary" onClick={() => void exportVideo()} disabled={exportProgress !== null}>
           <Icon name="export" />{exportProgress === null ? "Export MP4" : `${(exportProgress * 100).toFixed(0)}%`}
         </button>
+        {exportProgress !== null && (
+          <button onClick={cancelExport} title="Cancel export" aria-label="Cancel export">×</button>
+        )}
       </div>
       <div className="app-bin"><MediaBin /></div>
       <div className="app-preview"><Preview /></div>

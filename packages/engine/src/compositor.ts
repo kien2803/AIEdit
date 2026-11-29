@@ -223,18 +223,25 @@ export class Compositor {
     return tex;
   }
 
-  /**
-   * Draw one visual clip. `source` is a video element or text canvas.
-   * srcW/srcH = native pixels; the clip is scaled "contain" into the project
-   * frame, then the clip transform applies on top.
-   */
-  drawClip(clip: Clip, handle: MediaHandle, source: TexImageSource, srcW: number, srcH: number, t: TimeTicks, opacityMul = 1): void {
+  /** Per-frame transition draw modifiers (P5 presentations). */
+  drawClip(clip: Clip, handle: MediaHandle, source: TexImageSource, srcW: number, srcH: number, t: TimeTicks, opacityMul = 1,
+    drawFx?: { offsetX?: number; scissor?: { x: number; y: number; w: number; h: number } },
+  ): void {
     const gl = this.gl;
     const tex = this.textureFor(source, handle);
     if (!tex) return;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform1i(this.u("uTex"), 0);
+
+    if (drawFx?.scissor) {
+      const s = drawFx.scissor;
+      gl.enable(gl.SCISSOR_TEST);
+      const sx = s.x * (this.canvas.width / this.W);
+      const sh = s.h * (this.canvas.height / this.H);
+      const sy = this.canvas.height - (s.y + s.h) * (this.canvas.height / this.H); // project y-down -> GL y-up
+      gl.scissor(Math.round(sx), Math.round(sy), Math.round(s.w * (this.canvas.width / this.W)), Math.round(sh));
+    }
 
     const tr: Transform = sample(clip.transform, t - clip.start);
     const fx: EffectUniforms = uniformsFor(clip.effects);
@@ -255,7 +262,7 @@ export class Compositor {
     const cos = Math.cos(tr.rotation), sin = Math.sin(tr.rotation);
     const sx = (w / 2) / (this.W / 2);
     const sy = (h / 2) / (this.H / 2);
-    const tx = tr.x / (this.W / 2);
+    const tx = (tr.x + (drawFx?.offsetX ?? 0)) / (this.W / 2);
     const ty = -tr.y / (this.H / 2); // y down in project space
     // column-major mat3 for WebGL
     const m = new Float32Array([
@@ -265,5 +272,6 @@ export class Compositor {
     ]);
     gl.uniformMatrix3fv(this.uModel, false, m);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
+    if (drawFx?.scissor) gl.disable(gl.SCISSOR_TEST);
   }
 }

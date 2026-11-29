@@ -334,6 +334,7 @@ function buildAudioSection(
  */
 export function needsFrameRender(project: Project): boolean {
   for (const track of project.tracks) {
+    if (track.transitions?.length) return true;
     for (const clip of track.clips) {
       if (!clip.enabled) continue;
       if (clip.kind === "scene" || clip.kind === "adjustment") return true;
@@ -351,6 +352,15 @@ export interface FrameRenderPlan {
   fps: number;
   durationSec: number;
   frameCount: number;
+  /**
+   * Chunked mjpeg streaming (P8): frames are written to the runner FS as
+   * chunk000.mjpeg, chunk001.mjpeg… and ffmpeg reads them via the `concat:`
+   * protocol — bounds JS memory to one chunk instead of the whole film.
+   * Empty array = single "frames.mjpeg" (legacy path).
+   */
+  chunkFiles: string[];
+  /** frames per chunk (0 = unchunked). */
+  chunkFrames: number;
   /** Media asset inputs needed by the audio pass (same naming as inputs). */
   inputs: ExportPlanInput[];
   /** phase A: mjpeg stream → silent video.mp4 */
@@ -362,7 +372,7 @@ export interface FrameRenderPlan {
   outFile: string;
 }
 
-export function buildFramePlan(project: Project, options: ExportOptions = {}): FrameRenderPlan {
+export function buildFramePlan(project: Project, options: ExportOptions & { chunkFrames?: number } = {}): FrameRenderPlan {
   const { width: W, height: H } = project.settings;
   const fpsF = project.settings.fps.num / project.settings.fps.den;
   const end = project.tracks
@@ -390,8 +400,14 @@ export function buildFramePlan(project: Project, options: ExportOptions = {}): F
   for (const inp of inputs) inputArgs.push("-i", inp.file);
 
   // phase A: concatenated JPEG frames (image2pipe mjpeg) → silent mp4
+  const frameCount = Math.max(1, Math.ceil(durationSec * fpsF));
+  const chunkFrames = options.chunkFrames ?? 0;
+  const chunkFiles = chunkFrames > 0
+    ? Array.from({ length: Math.ceil(frameCount / chunkFrames) }, (_, i) => `chunk${String(i).padStart(3, "0")}.mjpeg`)
+    : [];
+  const mjpegInput = chunkFiles.length ? `concat:${chunkFiles.join("|")}` : "frames.mjpeg";
   const videoArgv = [
-    "-f", "image2pipe", "-c:v", "mjpeg", "-r", String(fpsF), "-i", "frames.mjpeg",
+    "-f", "image2pipe", "-c:v", "mjpeg", "-r", String(fpsF), "-i", mjpegInput,
     "-c:v", ...vCodec, "-pix_fmt", "yuv420p", "-r", String(fpsF),
     "-t", String(durationSec), "-y", "video.mp4",
   ];
@@ -421,7 +437,7 @@ export function buildFramePlan(project: Project, options: ExportOptions = {}): F
 
   return {
     width: W, height: H, fps: fpsF, durationSec,
-    frameCount: Math.max(1, Math.ceil(durationSec * fpsF)),
+    frameCount, chunkFiles, chunkFrames,
     inputs, videoArgv, audioArgv, muxArgv,
     outFile: "out.mp4",
   };
