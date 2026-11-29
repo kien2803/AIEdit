@@ -1,6 +1,6 @@
 import { produce, type Draft } from "immer";
 import type {
-  AdjustmentClip, AudioClip, Clip, ClipId, EffectInstance, EaseSpec, Keyframed, MediaAsset,
+  AdjustmentClip, AudioClip, Clip, ClipId, EffectInstance, EaseSpec, Keyframed, Marker, MediaAsset,
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
   TextStyle, Track, TrackId, Transform, VideoClip,
 } from "./model.js";
@@ -34,6 +34,14 @@ export type Op =
   | { type: "clip.split"; clipId: ClipId; at: TimeTicks; newClipId?: ClipId }
   | { type: "clip.setSpeed"; clipId: ClipId; speed: number }
   | { type: "clip.set"; clipId: ClipId; patch: ClipPatch }
+  /** Slip: shift sourceIn/sourceOut by delta without touching timeline bounds. */
+  | { type: "clip.slip"; clipId: ClipId; delta: TimeTicks }
+  /** Assign a shared linkId to a set of clips (A/V linking). */
+  | { type: "clip.link"; clipIds: ClipId[]; linkId: string }
+  | { type: "clip.unlink"; clipIds: ClipId[] }
+  | { type: "marker.add"; marker: Marker }
+  | { type: "marker.remove"; markerId: string }
+  | { type: "marker.set"; markerId: string; patch: Partial<Pick<Marker, "at" | "label" | "color">> }
   | { type: "effect.add"; clipId: ClipId; effect: EffectInstance }
   | { type: "effect.remove"; clipId: ClipId; effectId: string }
   | { type: "effect.setParam"; clipId: ClipId; effectId: string; key: string; value: number }
@@ -160,6 +168,23 @@ function assertValid(p: Project, op: Op): void {
     }
     case "clip.setSpeed": {
       if (op.speed === 0 || !Number.isFinite(op.speed)) throw new Error("clip.setSpeed: bad speed");
+      break;
+    }
+    case "clip.slip": {
+      const loc = findClip(p, op.clipId);
+      if (!loc) throw new Error(`clip.slip: unknown clip ${op.clipId}`);
+      const c = loc.clip;
+      if (!isMediaClip(c)) throw new Error("clip.slip: not a media clip");
+      const delta = Math.round(op.delta * Math.abs(c.speed));
+      if (c.sourceIn + delta < 0) throw new Error("clip.slip: sourceIn would go below 0");
+      const dur = p.assets[c.assetId]?.durationTicks;
+      if (dur !== undefined && c.sourceOut + delta > dur + 1) {
+        throw new Error("clip.slip: sourceOut beyond asset duration");
+      }
+      break;
+    }
+    case "marker.add": {
+      if (!op.marker.id || op.marker.at < 0) throw new Error("marker.add: bad marker");
       break;
     }
     default:
@@ -330,6 +355,47 @@ function applyOne(d: Draft<Project>, op: Op): void {
         : ({ static: staticOf(k) } as never);
       break;
     }
+    case "clip.slip": {
+      const loc = locate(d, op.clipId);
+      const c = loc.clip;
+      if (!isMediaClip(c)) throw new Error("clip.slip: not a media clip");
+      const delta = Math.round(op.delta * Math.abs(c.speed));
+      c.sourceIn += delta;
+      c.sourceOut += delta;
+      break;
+    }
+    case "clip.link": {
+      for (const id of op.clipIds) {
+        const loc = findClip(d as Project, id);
+        if (loc) loc.clip.linkId = op.linkId;
+      }
+      break;
+    }
+    case "clip.unlink": {
+      for (const id of op.clipIds) {
+        const loc = findClip(d as Project, id);
+        if (loc) delete loc.clip.linkId;
+      }
+      break;
+    }
+    case "marker.add": {
+      d.markers = d.markers ?? [];
+      d.markers.push(op.marker as Draft<Marker>);
+      d.markers.sort((a, b) => a.at - b.at);
+      break;
+    }
+    case "marker.remove": {
+      if (d.markers) {
+        const i = d.markers.findIndex((m) => m.id === op.markerId);
+        if (i >= 0) d.markers.splice(i, 1);
+      }
+      break;
+    }
+    case "marker.set": {
+      const m = d.markers?.find((m) => m.id === op.markerId);
+      if (m) Object.assign(m, op.patch);
+      break;
+    }
     case "clip.set": {
       const loc = locate(d, op.clipId);
       const c = loc.clip;
@@ -493,6 +559,40 @@ function inverseOf(p: Project, op: Op): Op[] {
       const loc = findClip(p, op.clipId);
       if (!loc) return [];
       return [{ type: "clip.replace", clipId: op.clipId, clip: snapshot(loc.clip) }];
+    }
+    case "clip.slip":
+      return [{ type: "clip.slip", clipId: op.clipId, delta: -op.delta }];
+    case "clip.link": {
+      const inv: Op[] = [{ type: "clip.unlink", clipIds: op.clipIds }];
+      // restore previous linkIds where clips already had one
+      for (const id of op.clipIds) {
+        const loc = findClip(p, id);
+        if (loc?.clip.linkId) inv.push({ type: "clip.link", clipIds: [id], linkId: loc.clip.linkId });
+      }
+      return inv;
+    }
+    case "clip.unlink": {
+      const inv: Op[] = [];
+      for (const id of op.clipIds) {
+        const loc = findClip(p, id);
+        if (loc?.clip.linkId) inv.push({ type: "clip.link", clipIds: [id], linkId: loc.clip.linkId });
+      }
+      return inv;
+    }
+    case "marker.add":
+      return [{ type: "marker.remove", markerId: op.marker.id }];
+    case "marker.remove": {
+      const m = p.markers?.find((m) => m.id === op.markerId);
+      return m ? [{ type: "marker.add", marker: snapshot(m) }] : [];
+    }
+    case "marker.set": {
+      const m = p.markers?.find((m) => m.id === op.markerId);
+      if (!m) return [];
+      const patch: Partial<Pick<Marker, "at" | "label" | "color">> = {};
+      for (const k of Object.keys(op.patch) as (keyof typeof patch)[]) {
+        if (m[k] !== undefined) (patch as Record<string, unknown>)[k] = m[k];
+      }
+      return [{ type: "marker.set", markerId: op.markerId, patch }];
     }
     case "effect.add":
       return [{ type: "effect.remove", clipId: op.clipId, effectId: op.effect.id }];

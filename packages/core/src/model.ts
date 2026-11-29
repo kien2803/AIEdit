@@ -16,6 +16,15 @@ export interface Project {
   assets: Record<AssetId, MediaAsset>;
   scenes: Record<SceneId, Scene>;
   tracks: Track[]; // index 0 = topmost video track
+  /** Timeline markers (chapter points / notes). */
+  markers?: Marker[];
+}
+
+export interface Marker {
+  id: string;
+  at: TimeTicks;
+  label: string;
+  color?: string;
 }
 
 export interface MediaAsset {
@@ -60,6 +69,8 @@ interface ClipBase {
   transform: Keyframed<Transform>;
   effects: EffectInstance[];
   enabled: boolean;
+  /** Clips sharing a linkId act as one for move/trim/delete (A/V linking). */
+  linkId?: string;
   /** Edge transitions (fade to content below / dip to black). A/B crossfade needs overlap. */
   transitions?: { in?: TransitionSpec; out?: TransitionSpec };
 }
@@ -181,6 +192,7 @@ export function createProject(over: Partial<Project["settings"]> = {}): Project 
     assets: {},
     scenes: {},
     tracks: [],
+    markers: [],
   };
 }
 
