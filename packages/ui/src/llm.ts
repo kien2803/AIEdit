@@ -1,4 +1,5 @@
 import type { Op } from "@aiedit/core";
+import { fetchWithTimeout } from "@aiedit/media-analysis";
 import type { EditorSnapshot } from "./prompt.js";
 import type { ParsedIntent } from "./ai.js";
 import { parsePrompt } from "./ai.js";
@@ -33,7 +34,7 @@ Keyframes: transform = {keys:[{at,value:{x,y,scaleX,scaleY,rotation,opacity},eas
 Rules: ids are unique strings like "el_1". Only use assetId values that exist in the provided project assets. Scene size = project resolution. For animation requests, build a scene.upsert + a scene clip.add (needs a video track — emit track.add if the project has none, use trackId "track_ai_v1"). Keep "reply" under 120 chars.`;
 
 /** Call an OpenAI-compatible chat endpoint → ParsedIntent (ops validated client-side). */
-export async function callLLM(text: string, s: EditorSnapshot, cfg: LLMSettings): Promise<ParsedIntent> {
+export async function callLLM(text: string, s: EditorSnapshot, cfg: LLMSettings, signal?: AbortSignal): Promise<ParsedIntent> {
   const state = {
     playheadSec: s.playhead / 90_000,
     resolution: { w: s.project.settings.width, h: s.project.settings.height },
@@ -41,7 +42,7 @@ export async function callLLM(text: string, s: EditorSnapshot, cfg: LLMSettings)
     tracks: s.project.tracks.map((t) => ({ id: t.id, kind: t.kind, clipCount: t.clips.length })),
     selection: s.selection,
   };
-  const res = await fetch(`${cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
+  const res = await fetchWithTimeout(`${cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
     body: JSON.stringify({
@@ -53,7 +54,7 @@ export async function callLLM(text: string, s: EditorSnapshot, cfg: LLMSettings)
       temperature: 0.3,
       response_format: { type: "json_object" },
     }),
-  });
+  }, 45_000, signal);
   if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   const raw = data.choices?.[0]?.message?.content ?? "{}";

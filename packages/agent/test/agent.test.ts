@@ -356,6 +356,33 @@ describe("Orchestrator end-to-end", () => {
     expect(run.status).toBe("cancelled");
   });
 
+  it("pause blocks progress, resume completes the run", async () => {
+    const p = projectWithAssets(["v1", "v2", "v3", "v4"]);
+    const { ctx } = makeCtx(p, {});
+    const orch = new Orchestrator({ ctx, planner: new HeuristicPlanner(), limits: { maxAnalyzeAssets: 10 } });
+    const promise = orch.start("make a 8s video", "autopilot");
+    orch.pause();
+    // give the run a tick to reach a gate — it must not finish while paused
+    await new Promise((r) => setTimeout(r, 20));
+    const stillRunning = Promise.race([promise.then(() => "done"), Promise.resolve("running")]);
+    expect(await stillRunning).toBe("running");
+    orch.resume();
+    const run = await promise;
+    expect(run.status).toBe("completed");
+  });
+
+  it("cancel while paused resolves the waiter as cancelled", async () => {
+    const p = projectWithAssets(["v1", "v2"]);
+    const { ctx } = makeCtx(p, {});
+    const orch = new Orchestrator({ ctx, planner: new HeuristicPlanner(), limits: { maxAnalyzeAssets: 10 } });
+    const promise = orch.start("make a 8s video", "autopilot");
+    orch.pause();
+    await new Promise((r) => setTimeout(r, 20));
+    orch.cancel();
+    const run = await promise;
+    expect(run.status).toBe("cancelled");
+  });
+
   it("fails cleanly with no footage", async () => {
     const { ctx } = makeCtx(createProject());
     const orch = new Orchestrator({ ctx, planner: new HeuristicPlanner() });

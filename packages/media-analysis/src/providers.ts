@@ -1,4 +1,5 @@
 import { ticks, type TimeTicks } from "@aiedit/core";
+import { fetchWithTimeout } from "./http.js";
 import type { SampledFrame, TranscriptSegment } from "./types.js";
 
 /**
@@ -25,6 +26,10 @@ export interface ProviderConfig {
   baseURL: string;
   apiKey: string;
   model: string;
+  /** Hard request cap (ms). Defaults: transcription 120s, vision 60s. */
+  timeoutMs?: number;
+  /** Optional caller abort (e.g. agent cancel). */
+  signal?: AbortSignal;
 }
 
 export class OpenAITranscription implements TranscriptionProvider {
@@ -38,11 +43,11 @@ export class OpenAITranscription implements TranscriptionProvider {
     fd.append("response_format", "verbose_json");
     fd.append("timestamp_granularities[]", "segment");
 
-    const res = await fetch(`${this.cfg.baseURL.replace(/\/$/, "")}/v1/audio/transcriptions`, {
+    const res = await fetchWithTimeout(`${this.cfg.baseURL.replace(/\/$/, "")}/v1/audio/transcriptions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${this.cfg.apiKey}` },
       body: fd,
-    });
+    }, this.cfg.timeoutMs ?? 120_000, this.cfg.signal);
     if (!res.ok) throw new Error(`transcription ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const data = await res.json() as {
       segments?: { start: number; end: number; text: string }[];
@@ -75,7 +80,7 @@ export class WhisperCppProvider implements TranscriptionProvider {
     const fd = new FormData();
     fd.append("file", new File([blob], `audio.${extFor(mimeType)}`, { type: mimeType }));
     fd.append("response_format", "json");
-    const res = await fetch(`${this.baseURL.replace(/\/$/, "")}/inference`, { method: "POST", body: fd });
+    const res = await fetchWithTimeout(`${this.baseURL.replace(/\/$/, "")}/inference`, { method: "POST", body: fd }, 120_000);
     if (!res.ok) throw new Error(`whisper.cpp ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const data = await res.json() as { transcription?: { offsets?: { from: number; to: number }; text: string }[] };
     const segs = data.transcription ?? [];
@@ -111,7 +116,7 @@ export class OpenAIVision implements VisionProvider {
       },
       ...picked.map((f) => ({ type: "image_url", image_url: { url: f.dataUrl, detail: "low" } })),
     ];
-    const res = await fetch(`${this.cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
+    const res = await fetchWithTimeout(`${this.cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.cfg.apiKey}` },
       body: JSON.stringify({
@@ -120,7 +125,7 @@ export class OpenAIVision implements VisionProvider {
         temperature: 0.2,
         max_tokens: 600,
       }),
-    });
+    }, this.cfg.timeoutMs ?? 60_000, this.cfg.signal);
     if (!res.ok) throw new Error(`vision ${res.status}: ${(await res.text()).slice(0, 200)}`);
     const data = await res.json();
     const raw: string = data.choices?.[0]?.message?.content ?? "{}";

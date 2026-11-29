@@ -16,7 +16,8 @@ import {
   putSnapshot, listSnapshots, deleteSnapshot as dbDeleteSnapshot, type SnapshotRecord,
 } from "./mediadb.js";
 import {
-  analyzeAsset as runAnalysisPipeline, IdbAnalysisCache, OpenAITranscription, OpenAIVision,
+  analyzeAsset as runAnalysisPipeline, fetchWithTimeout, IdbAnalysisCache,
+  OpenAITranscription, OpenAIVision,
   ANALYSIS_SCHEMA_VERSION,
   type AssetAnalysis, type AnalysisCache,
 } from "@aiedit/media-analysis";
@@ -174,11 +175,11 @@ let agentOrch: Orchestrator | null = null;
 function modelClientFor(cfg: { baseURL: string; model: string; apiKey: string }): ModelClient {
   return {
     chat: async (messages) => {
-      const res = await fetch(`${cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
+      const res = await fetchWithTimeout(`${cfg.baseURL.replace(/\/$/, "")}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
         body: JSON.stringify({ model: cfg.model, messages, temperature: 0.3, response_format: { type: "json_object" } }),
-      });
+      }, 60_000);
       if (!res.ok) throw new Error(`LLM ${res.status}: ${(await res.text()).slice(0, 200)}`);
       const data = await res.json();
       return String(data.choices?.[0]?.message?.content ?? "{}");
@@ -1110,8 +1111,10 @@ export const useEditor = create<EditorState>((set, get) => {
       const planner = cfg.apiKey
         ? new MultiRolePlanner(modelClientFor(cfg))
         : new HeuristicPlanner();
+      // Manual = suggest-only: if a run is ever triggered in manual mode it
+      // must behave like assist (proposals), never autonomous mutation.
       const uiMode = get().agentMode;
-      const mode: AgentMode = uiMode === "manual" ? "autopilot" : uiMode;
+      const mode: AgentMode = uiMode === "manual" ? "assist" : uiMode;
       agentOrch = new Orchestrator({
         ctx: agentCtx, planner,
         onEvent: (run) => set({ agentRun: { ...run, history: [...run.history], toolCalls: [...run.toolCalls] } }),
@@ -1141,7 +1144,7 @@ export const useEditor = create<EditorState>((set, get) => {
       const cfg = get().llm;
       const director = cfg.apiKey ? new LLMDirector(modelClientFor(cfg)) : new HeuristicDirector();
       const uiMode = get().agentMode;
-      const mode: AgentMode = uiMode === "manual" ? "autopilot" : uiMode;
+      const mode: AgentMode = uiMode === "manual" ? "assist" : uiMode;
       agentOrch = new Orchestrator({
         ctx: agentCtx, planner: new HeuristicPlanner(), director,
         onEvent: (run) => set({ agentRun: { ...run, history: [...run.history], toolCalls: [...run.toolCalls] } }),
@@ -1302,9 +1305,13 @@ export const useEditor = create<EditorState>((set, get) => {
     },
 
     loadProject: async (file) => {
-      const p = deserializeProject(await file.text());
-      const missing = await hydrateMedia(p, set);
-      swapProject(p, missing);
+      try {
+        const p = deserializeProject(await file.text());
+        const missing = await hydrateMedia(p, set);
+        swapProject(p, missing);
+      } catch (e) {
+        alert(`Could not open project: ${e instanceof Error ? e.message : String(e)}`);
+      }
     },
 
     restoreSession: async () => {
@@ -1346,17 +1353,17 @@ export const useEditor = create<EditorState>((set, get) => {
       // frame-render path for anything the filter graph can't express exactly
       // (scenes, adjustment layers, animated transforms, transitions, remaps)
       if (needsFrameRender(s.project)) return exportFrameRender(get, set);
-      set({ exportProgress: 0 });
+      set({ exportProgress: 0, exportCancel: false });
+      const signal: ExportSignal = { get cancelled() { return get().exportCancel; } };
       try {
         const project = s.project;
-        // 1. render text clips to PNGs (same rasterizer as preview text path)
+        // 1. measure text clips (same rasterizer as preview text path)
         const textDims: Record<string, { w: number; h: number }> = {};
         const files: Record<string, Uint8Array> = {};
         for (const track of project.tracks) {
           for (const clip of track.clips) {
             if (clip.kind !== "text") continue;
-            const { png, w, h } = renderTextPng(clip, project.settings.width);
-            files[`text0.png`] = png; // placeholder — real name resolved below
+            const { w, h } = renderTextPng(clip, project.settings.width);
             textDims[clip.id] = { w, h };
           }
         }
@@ -1364,6 +1371,7 @@ export const useEditor = create<EditorState>((set, get) => {
         const plan = buildExportPlan(project, textDims);
         // 3. resolve input files
         for (const inp of plan.inputs) {
+          if (signal.cancelled) throw new ExportCancelledError();
           if (inp.assetId) {
             const url = project.assets[inp.assetId]!.sourceUrl;
             const buf = await (await fetch(url)).arrayBuffer();
@@ -1378,13 +1386,15 @@ export const useEditor = create<EditorState>((set, get) => {
         }
         // 4. run
         const runner = new WasmRunner();
-        const out = await runner.run(plan, files, (f) => set({ exportProgress: f }));
+        const out = await runner.run(plan, files, (f) => set({ exportProgress: f }), signal);
         downloadBlob(new Blob([out as never], { type: "video/mp4" }), `aiedit-${Date.now()}.mp4`);
       } catch (e) {
-        console.error("export failed", e);
-        alert(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+        if (!(e instanceof ExportCancelledError)) {
+          console.error("export failed", e);
+          alert(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
       } finally {
-        set({ exportProgress: null });
+        set({ exportProgress: null, exportCancel: false });
       }
     },
 
