@@ -12,7 +12,8 @@ as behavioral training data for future edit-assist models.
 - `packages/export` — project → ffmpeg filter graph → MP4 (wasm runner)
 - `packages/template` — capture selected clips → reusable templates with params/bindings/elasticity
 - `packages/media-analysis` — footage intelligence: audio peaks, frame sampling, scene detection, transcript/vision providers
-- `packages/agent` — the AI Director: analyze → plan → execute → review → revise orchestrator
+- `packages/agent` — the AI Director: analyze → plan → execute → review → revise orchestrator, editing SDK (inspect/canApply/setProperty/setKeyframe/preview/commit/rollback)
+- `packages/motion` — motion design brain: skill builders, doctrine docs + resolver, blueprint IR, creative memory, eval benchmark
 - `apps/web` — Vite app
 
 ## Develop
@@ -24,7 +25,9 @@ pnpm -r test      # unit + real-ffmpeg e2e tests
 pnpm -r typecheck
 ```
 
-See `AGENTS.md` for architecture conventions.
+See `AGENTS.md` for architecture conventions, `docs/arch-research.md` for
+the HyperFrames/Remotion comparative study + phase map, and
+`docs/editing-roadmap.md` for the CapCut-capability milestone plan.
 
 ## Dev diary
 
@@ -97,3 +100,33 @@ The big push. `packages/agent` and `packages/media-analysis` exist now:
 
 The editor can now watch footage, propose a cut, and check its own work.
 From here the loop tightens: better analysis, better plans, more review signal.
+
+### 2026-11-29 — motion brain, precision tools, and a new coat of paint
+
+Three work-streams landed:
+
+- **CapCut-class editing (M1).** Slip/slide/roll edits, linked clips,
+  timeline markers, ripple insert — all as real ops with inverses, not UI
+  tricks. Slip got its own primitive (`clip.slip`); roll/slide decompose
+  into existing trim/move ops so undo and export replay them for free.
+- **HyperFrames/Remotion architecture pass (P1–P8).** Studied both
+  reference repos (`docs/arch-research.md`), then built: a shared property
+  schema in `core` (one PropSpec vocabulary feeding Inspector, validation,
+  and agent tool schemas); 10 doctrine skill docs + a runtime resolver the
+  director actually consults; SceneClip loop/freeze/pingpong/params;
+  first-class A/B track transitions (timing/presentation split, spring
+  easings, scissored slides/wipes in the compositor); the agent editing
+  SDK with transaction verbs; a technical linter plus frame-evidence
+  criticism (the critic now renders boundary frames and flags abrupt cuts
+  and black frames); chunked, cancellable, instrumented export.
+- **Vantage redesign.** The UI got a proper design pass — blue-black
+  instrument look, Geologica, one lime accent, real SVG icons instead of
+  emoji, focus-visible states, mobile layout fixes. 104 lint findings
+  swept to zero; all interactions preserved.
+
+Also: `packages/motion` — the motion design brain. Skill builders, a
+blueprint IR with validation, heuristic + LLM directors, a structural
+critic, creative memory (accept/override events → a preference profile),
+and an eval harness that runs the whole pipeline headlessly and scores it.
+
+New tests everywhere: 169 passing across the workspace.
