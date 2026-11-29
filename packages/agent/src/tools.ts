@@ -1,10 +1,14 @@
 import {
-  clampTrimDelta, createTrack, findClip, makeAudioClip, makeTextClip, makeVideoClip,
-  resolvePlacement, timelineEnd, ticks, validateOps,
+  capabilitySummary, clampTrimDelta, createTrack, findClip, makeAudioClip, makeTextClip, makeVideoClip,
+  propsForTarget, resolvePlacement, timelineEnd, ticks, validateOps,
   type AssetId, type Op, type Project, type TimeTicks, type Track,
 } from "@aiedit/core";
 import { makeEffect } from "@aiedit/engine";
 import { loudnessStats, textMatchScore } from "@aiedit/media-analysis";
+import {
+  ENGINE_CAPABILITIES, MOTION_SKILLS, searchKnowledge,
+  getSkillDoc, listSkillDocs, resolveSkills,
+} from "@aiedit/motion";
 import type { AgentContext, AgentMode, ArgSchema, ToolDef, ToolResult } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -500,6 +504,111 @@ export function buildToolRegistry(): Map<string, ToolDef> {
         if (f.luma < 0.02) black++;
       }
       return ok(`${frames.length} frames rendered, ${black} near-black`, { frames, black });
+    },
+  });
+
+  // ============================== MOTION ================================
+  tools.push({
+    name: "get_capabilities",
+    description: "The engine's honest vocabulary + the shared property schema (targets, prop ids, keyframable flags, ranges). Call before choosing properties, effects, eases or transitions.",
+    permission: "read",
+    args: { target: T("string", { description: "optional target id (transform, textStyle, clip, transition, effect.<type>…) for full PropSpec detail" }) },
+    run: async (_ctx, a) => {
+      const target = a["target"] as string | undefined;
+      if (target) {
+        const specs = propsForTarget(target);
+        if (!specs.length) return fail(`unknown target "${target}" — targets: ${Object.keys(capabilitySummary()).join(", ")}`);
+        return ok(`${specs.length} props on ${target}`, specs.map((s) => ({
+          id: s.id, type: s.type, default: s.default, min: s.min, max: s.max,
+          step: s.step, unit: s.unit, options: s.options, keyframable: s.keyframable,
+          preview: s.preview, export: s.export, perf: s.perf,
+        })));
+      }
+      return ok("capabilities", { engine: ENGINE_CAPABILITIES, props: capabilitySummary() });
+    },
+  });
+
+  tools.push({
+    name: "resolve_skills",
+    description: "Resolve which motion-design doctrine docs apply to a task — the SkillResolver the director uses.",
+    permission: "read",
+    args: {
+      text: REQ("string", { description: "task/brief text" }),
+      stage: T("string", { enum: ["planning", "execution", "critique"], description: "pipeline stage filter" }),
+      limit: T("integer", { min: 1, max: 10 }),
+    },
+    run: async (_ctx, a) => {
+      const docs = resolveSkills(
+        { text: a["text"] as string, ...(a["stage"] ? { stage: a["stage"] as "planning" | "execution" | "critique" } : {}) },
+        { limit: (a["limit"] as number | undefined) ?? 3 },
+      );
+      return ok(`${docs.length} skill doc(s)`, docs.map((d) => ({ id: d.id, name: d.name, stage: d.stage, sections: d.sections })));
+    },
+  });
+
+  tools.push({
+    name: "get_skill",
+    description: "Fetch a full motion-doctrine doc (principles, params, good/bad, validation) by id, or list ids when omitted.",
+    permission: "read",
+    args: { id: T("string") },
+    run: async (_ctx, a) => {
+      const id = a["id"] as string | undefined;
+      if (!id) return ok(`${listSkillDocs().length} docs`, listSkillDocs());
+      const doc = getSkillDoc(id);
+      if (!doc) return fail(`unknown skill doc "${id}" — ids: ${listSkillDocs().map((d) => d.id).join(", ")}`);
+      return ok(`${doc.id} (${doc.stage})`, doc.body);
+    },
+  });
+
+  tools.push({
+    name: "search_knowledge",
+    description: "Semantic search over the motion-design knowledge base (principles, easing, typography, particles…).",
+    permission: "read",
+    args: { query: REQ("string"), limit: T("integer", { min: 1, max: 10 }) },
+    run: async (_ctx, a) => {
+      const hits = await searchKnowledge(a["query"] as string, { limit: (a["limit"] as number | undefined) ?? 5 });
+      return ok(`${hits.length} knowledge hits`, hits.map((h) => ({
+        concept: h.entry.concept, why: h.entry.why, when: h.entry.when,
+        whenNot: h.entry.whenNot, params: h.entry.params, score: +h.score.toFixed(2),
+      })));
+    },
+  });
+
+  tools.push({
+    name: "list_motion_skills",
+    description: "Catalog of motion-design skills the engine can actually render (params + timing constraints).",
+    permission: "read",
+    args: {},
+    run: async () => {
+      const list = Object.values(MOTION_SKILLS).map((s) => ({
+        id: s.id, name: s.name, capabilities: s.capabilities, params: Object.keys(s.params),
+        timingSec: [ticks.toSeconds(s.timingConstraints.minTicks), ticks.toSeconds(s.timingConstraints.maxTicks)],
+        perfCost: s.perfCost, example: s.example,
+      }));
+      return ok(`${list.length} skills`, list);
+    },
+  });
+
+  tools.push({
+    name: "preview_skill",
+    description: "Dry-run a motion skill with params — returns element count + scene duration, no mutation.",
+    permission: "read",
+    args: { skillId: REQ("string"), params: T("object") },
+    run: async (_ctx, a) => {
+      const skill = MOTION_SKILLS[a["skillId"] as string];
+      if (!skill) return fail(`unknown skill ${a["skillId"]}`);
+      const recipe = skill.build((a["params"] as Record<string, unknown> | undefined) ?? {}, {
+        width: 1920, height: 1080,
+        palette: { base: "#0e1116", accent: "#4f8cff", muted: "#9db8e8" },
+        idGen: (p) => `preview-${p}`,
+      });
+      const kinds = recipe.elements.reduce<Record<string, number>>((m, e) => {
+        m[e.kind] = (m[e.kind] ?? 0) + 1;
+        return m;
+      }, {});
+      return ok(`${recipe.elements.length} elements, ${ticks.toSeconds(recipe.durationTicks).toFixed(1)}s`, {
+        elementCount: recipe.elements.length, durationSec: +ticks.toSeconds(recipe.durationTicks).toFixed(2), kinds,
+      });
     },
   });
 

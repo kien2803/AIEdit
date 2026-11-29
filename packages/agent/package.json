@@ -11,6 +11,7 @@
   "dependencies": {
     "@aiedit/core": "workspace:*",
     "@aiedit/media-analysis": "workspace:*",
+    "@aiedit/motion": "workspace:*",
     "@aiedit/template": "workspace:*",
     "@aiedit/engine": "workspace:*"
   },

@@ -1,4 +1,6 @@
 import { newId, ticks, validateOps, type Op, type TimeTicks } from "@aiedit/core";
+import { blueprintToOps, critiqueMotion, planMotionRevision, resolveSkills, validateBlueprint } from "@aiedit/motion";
+import type { DirectorDeps, MotionDirector } from "./director.js";
 import { planToOps } from "./compile.js";
 import type { EditPlanner } from "./planner.js";
 import { validatePlan } from "./planner.js";
@@ -31,6 +33,8 @@ const DEF_LIMITS: OrchestratorLimits = { maxRevisions: 2, maxAnalyzeAssets: 8, t
 export interface OrchestratorDeps {
   ctx: AgentContext;
   planner: EditPlanner;
+  /** required for `startMotion` — turns a brief into a MotionDesignBlueprint. */
+  director?: MotionDirector;
   tools?: Map<string, ToolDef>;
   limits?: Partial<OrchestratorLimits>;
   onEvent?: (run: AgentRun) => void;
@@ -113,7 +117,7 @@ export class Orchestrator {
   async start(goal: string, mode: AgentMode): Promise<AgentRun> {
     const { ctx } = this.deps;
     const run: AgentRun = {
-      runId: newId("run"), goal, mode, status: "idle", currentStep: "init",
+      runId: newId("run"), goal, kind: "edit", mode, status: "idle", currentStep: "init",
       iterations: 0, history: [], toolCalls: [], startedAt: Date.now(), appliedBatches: [],
     };
     this.paused = false;
@@ -214,6 +218,125 @@ export class Orchestrator {
         }
         const r = ctx.applyOps(fix, `agent:revise ${run.iterations}`, mode);
         this.emit(run, "ops", `revision ${run.iterations}: ${r.applied} ops applied`);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return finish(msg === "cancelled" ? "cancelled" : "failed", msg === "cancelled" ? undefined : msg);
+    }
+  }
+
+  /**
+   * Motion-pipeline run — the creative sibling of `start`:
+   *   brief → director (MotionDesignBlueprint) → validate → compile → apply
+   *   → artistic critique → auto-revise loop.
+   * No footage analysis: motion scenes are generated, not assembled.
+   */
+  async startMotion(brief: string, mode: AgentMode, deps: DirectorDeps = {}): Promise<AgentRun> {
+    const { ctx, director } = this.deps;
+    const run: AgentRun = {
+      runId: newId("run"), goal: brief, kind: "motion", mode, status: "idle",
+      currentStep: "init", iterations: 0, history: [], toolCalls: [],
+      startedAt: Date.now(), appliedBatches: [],
+    };
+    this.paused = false;
+    this.cancelled = false;
+    const finish = (status: AgentRunStatus, err?: string) => {
+      this.setStatus(run, status);
+      run.finishedAt = Date.now();
+      if (err) run.error = err;
+      this.deps.onEvent?.(run);
+      return run;
+    };
+    if (!director) return finish("failed", "no motion director configured");
+
+    try {
+      await this.gate(run);
+
+      // ---------- DIRECTING (creative planning) ----------
+      this.setStatus(run, "planning");
+      const blueprint = await director.direct(ctx, brief, deps);
+      run.blueprint = blueprint;
+      this.emit(run, "plan", blueprint.rationale || blueprint.concept, blueprint);
+
+      // ---------- VALIDATING ----------
+      this.setStatus(run, "validating_plan");
+      const bpErr = validateBlueprint(blueprint);
+      if (bpErr) return finish("failed", `invalid blueprint: ${bpErr}`);
+
+      const compiled = blueprintToOps(ctx.getProject(), blueprint, ctx.newId);
+      const check = validateOps(ctx.getProject(), compiled.ops);
+      if (!check.ok) return finish("failed", `compiled ops invalid: ${check.issues[0]?.message}`);
+      for (const w of compiled.warnings) this.emit(run, "note", w);
+
+      // ---------- EXECUTE → CRITIQUE → REVISE loop ----------
+      for (;;) {
+        await this.gate(run);
+        this.setStatus(run, "executing");
+        const applied = ctx.applyOps(compiled.ops, `motion:${brief.slice(0, 40)}`, mode);
+        run.appliedBatches.push(`batch:${run.iterations}:${applied.applied}`);
+        this.emit(run, "ops", mode === "assist"
+          ? `proposed ${applied.applied} ops for review`
+          : `applied ${applied.applied} ops (${compiled.sceneIds.length} scenes)`);
+        if (mode === "assist") {
+          this.emit(run, "decision", "Assist mode — ops are proposals; approve them in the Proposals bar.");
+          return finish("needs_user_input");
+        }
+
+        // ---------- ARTISTIC CRITIQUE ----------
+        await this.gate(run);
+        this.setStatus(run, "reviewing");
+        const allScenes = ctx.getProject().scenes ?? {};
+        const pairs = compiled.sceneIds
+          .map((id) => ({ sceneId: id, scene: allScenes[id] }))
+          .filter((p): p is { sceneId: string; scene: NonNullable<typeof p.scene> } => Boolean(p.scene));
+        const proj = ctx.getProject();
+        const critiqueDocs = resolveSkills({ text: brief, stage: "critique" });
+        const critique = critiqueMotion(pairs, {
+          width: proj.settings.width, height: proj.settings.height,
+          palette: blueprint.palette,
+        });
+        const issues = critique.issues;
+        run.review = {
+          ok: critique.ok,
+          issues: issues.map((i) => ({
+            kind: i.category, severity: i.severity, message: i.message,
+            ...(i.at !== undefined ? { at: i.at } : {}),
+            fixable: i.autoFixable,
+          })),
+          inspected: {
+            timeline: true, renderedFrames: critique.inspected.renderedFrames,
+            audioEvents: false, visionFrames: 0, outputAudio: false,
+          },
+        };
+        this.emit(run, "review", issues.length
+          ? `${issues.length} artistic issue(s): ${issues.slice(0, 2).map((i) => i.category).join(", ")}`
+          : "critique clean", { issues, doctrine: critiqueDocs.map((d) => d.id) });
+
+        const fixable = issues.filter((i) => i.autoFixable);
+        const hasBudget = run.iterations < this.limits.maxRevisions;
+        const revision = fixable.length && hasBudget
+          ? planMotionRevision(ctx.getProject(), fixable)
+          : { ops: [], skipped: [] as string[] };
+        for (const s of revision.skipped.slice(0, 3)) this.emit(run, "note", `no auto-fix: ${s}`);
+        const fix = revision.ops;
+        if (!fix.length) {
+          if (issues.length) this.emit(run, "note", hasBudget
+            ? `${issues.length} issue(s) need manual polish (no auto-fix)`
+            : `revision budget used — ${issues.length} issue(s) left`);
+          return finish("completed");
+        }
+
+        // ---------- REVISING ----------
+        this.setStatus(run, "revising");
+        run.iterations++;
+        const rc = validateOps(ctx.getProject(), fix);
+        if (!rc.ok) {
+          this.emit(run, "note", `revision ops invalid (${rc.issues[0]?.message}) — finishing`);
+          return finish("completed");
+        }
+        const r = ctx.applyOps(fix, `motion:revise ${run.iterations}`, mode);
+        this.emit(run, "ops", `revision ${run.iterations}: ${r.applied} ops applied`);
+        return finish("completed");
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

@@ -42,10 +42,15 @@ export interface ReviewIssue {
     | "black_frame" | "gap" | "overrun" | "underrun" | "abrupt_cut"
     | "caption_overflow" | "caption_timing" | "audio_gap" | "silence_kept"
     | "no_audio" | "music_missing" | "audio_loud" | "pacing" | "format"
-    | "semantic";
+    | "semantic"
+    // artistic critic categories (motion runs)
+    | "composition" | "hierarchy" | "typography" | "smoothness"
+    | "timing" | "easing" | "transition" | "consistency" | "color" | "intent";
   severity: "warn" | "error";
   message: string;
   at?: TimeTicks;
+  /** the artistic critic marks issues a deterministic reviser can fix. */
+  fixable?: boolean;
 }
 
 export interface ReviewResult {
@@ -58,11 +63,15 @@ export interface ReviewResult {
 export interface AgentRun {
   runId: string;
   goal: string;
+  /** "edit" = footage pipeline (EditingPlan); "motion" = creative pipeline (MotionDesignBlueprint). */
+  kind: "edit" | "motion";
   mode: AgentMode;
   status: AgentRunStatus;
   currentStep: string;
   iterations: number;
   plan?: EditingPlan;
+  /** motion runs carry the creative IR instead of an EditingPlan. */
+  blueprint?: import("@aiedit/motion").MotionDesignBlueprint;
   history: AgentEvent[];
   toolCalls: ToolCallRecord[];
   review?: ReviewResult;
