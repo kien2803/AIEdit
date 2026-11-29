@@ -25,14 +25,17 @@ export function ChatPanel(): React.ReactElement {
   const dispatch = useEditor((s) => s.dispatch);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const runAction = (action: string) => {
+  const runAction = (action: string, text: string) => {
     const s = useEditor.getState();
     switch (action) {
       case "split": s.splitAtPlayhead(); break;
       case "deleteSelected": s.deleteSelected(); break;
       case "cutSilences": s.cutSilences(s.selection[0]!); break;
       case "introScene": s.addIntroScene(); break;
+      case "motionGraphic": s.addMotionGraphicScene(); break;
+      case "promoVideo": s.addPromoVideo(); break;
       case "sceneClip": s.addSceneClip(); break;
+      case "motionBrief": void s.runMotionBrief(text); break;
       case "undo": s.undo(); break;
       case "redo": s.redo(); break;
       case "togglePlay": s.togglePlay(); break;
@@ -59,12 +62,12 @@ export function ChatPanel(): React.ReactElement {
             role: "ai",
             text: check.ok
               ? parsed.reply
-              : `${parsed.reply}\n\n⚠ generated ops rejected by validation:\n${check.issues.slice(0, 4).map((i) => `• ${i.op}: ${i.message}`).join("\n")}`,
+              : `${parsed.reply}\n\nGenerated ops rejected by validation:\n${check.issues.slice(0, 4).map((i) => `- ${i.op}: ${i.message}`).join("\n")}`,
             ...(parsed.ops && check.ok ? { ops: parsed.ops, label: parsed.label } : {}),
             ...(!check.ok ? { invalid: check.issues.map((i) => `${i.op}: ${i.message}`) } : {}),
           },
         ]);
-        if (parsed.action) runAction(parsed.action);
+        if (parsed.action) runAction(parsed.action, text);
       })
       .finally(() => {
         setBusy(false);
@@ -79,7 +82,7 @@ export function ChatPanel(): React.ReactElement {
     const check = validateOps(useEditor.getState().project, msg.ops);
     if (!check.ok) {
       setMsgs((m) => m.map((x, j) => (j === i
-        ? { ...x, invalid: check.issues.map((e) => `${e.op}: ${e.message}`), text: `${x.text}\n\n⚠ ops no longer valid: ${check.issues[0]!.message}` }
+        ? { ...x, invalid: check.issues.map((e) => `${e.op}: ${e.message}`), text: `${x.text}\n\nOps no longer valid: ${check.issues[0]!.message}` }
         : x)));
       return;
     }
@@ -93,10 +96,10 @@ export function ChatPanel(): React.ReactElement {
         {msgs.map((m, i) => (
           <div key={i} className={`cp-msg ${m.role}`}>
             <div>{m.text}</div>
-            {m.invalid && <div className="cp-invalid">{m.invalid.slice(0, 3).join(" · ")}</div>}
+            {m.invalid && <div className="cp-invalid">{m.invalid.slice(0, 3).join("; ")}</div>}
             {m.ops && (
               <button className="cp-apply" disabled={m.applied} onClick={() => apply(i)}>
-                {m.applied ? "✓ applied" : `Apply (${m.ops.length} ops)`}
+                {m.applied ? "Applied" : `Apply (${m.ops.length} ops)`}
               </button>
             )}
           </div>

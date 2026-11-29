@@ -8,19 +8,25 @@ import {
 } from "@aiedit/core";
 import { buildExportPlan } from "../src/plan.js";
 
-const hasFFmpeg = (() => {
-  try { execSync("ffmpeg -version", { stdio: "ignore" }); return true; }
-  catch { return false; }
+// pick an h264 encoder present in this ffmpeg build (not all builds ship libopenh264)
+const h264Encoder = (() => {
+  try {
+    const encoders = execSync("ffmpeg -hide_banner -encoders").toString();
+    for (const enc of ["libx264", "libopenh264", "h264_mf"]) {
+      if (encoders.includes(enc)) return enc;
+    }
+  } catch { /* no ffmpeg */ }
+  return null;
 })();
 
-describe.skipIf(!hasFFmpeg)("e2e: real ffmpeg run", () => {
+describe.skipIf(!h264Encoder)("e2e: real ffmpeg run", () => {
   it("renders a 3s output from a generated source", () => {
     const dir = mkdtempSync(join(tmpdir(), "aiedit-e2e-"));
     const src = join(dir, "in0.mp4");
     execFileSync("ffmpeg", [
       "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30",
       "-f", "lavfi", "-i", "sine=frequency=440",
-      "-t", "10", "-c:v", "libopenh264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+      "-t", "10", "-c:v", h264Encoder!, "-pix_fmt", "yuv420p", "-c:a", "aac",
       "-y", src,
     ], { stdio: "ignore" });
 
@@ -37,7 +43,7 @@ describe.skipIf(!hasFFmpeg)("e2e: real ffmpeg run", () => {
       makeVideoClip({ id: "c2", assetId: "a1", start: sec(2), sourceIn: sec(4), sourceOut: sec(7) }),
     );
 
-    const plan = buildExportPlan(p, {}, { videoCodecArgs: ["libopenh264"] });
+    const plan = buildExportPlan(p, {}, { videoCodecArgs: [h264Encoder!] });
     for (const inp of plan.inputs) {
       const asset = p.assets[inp.assetId!]!;
       writeFileSync(join(dir, inp.file), readFileSync(asset.sourceUrl));

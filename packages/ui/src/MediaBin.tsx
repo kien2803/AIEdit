@@ -2,6 +2,7 @@ import React, { useRef } from "react";
 import { ticks } from "@aiedit/core";
 import { useEditor } from "./store.js";
 import { TemplatesPanel } from "./TemplatesPanel.jsx";
+import { Icon } from "./icons.jsx";
 
 export function MediaBin(): React.ReactElement {
   const project = useEditor((s) => s.project);
@@ -20,7 +21,7 @@ export function MediaBin(): React.ReactElement {
     <div className="mb-root">
       <div className="mb-head">
         <span>Media</span>
-        <button onClick={() => inputRef.current?.click()}>Import</button>
+        <button onClick={() => inputRef.current?.click()}><Icon name="import" />Import</button>
         <input
           ref={inputRef} type="file" multiple hidden
           accept="video/*,audio/*,image/*"
@@ -45,9 +46,9 @@ export function MediaBin(): React.ReactElement {
               : <span className={`mb-kind kind-${a.kind}`}>{a.kind[0]!.toUpperCase()}</span>}
             <span className="mb-name" title={a.name}>
               {a.name}
-              {missingAssets.includes(a.id) && <span className="mb-missing" title="Media file not found locally — re-import it">⚠ missing</span>}
+              {missingAssets.includes(a.id) && <span className="mb-missing" title="Media file not found locally, re-import it"><Icon name="warn" size={10} /> missing</span>}
             </span>
-            <span className="mb-dur">{a.durationTicks !== undefined ? `${ticks.toSeconds(a.durationTicks).toFixed(1)}s` : "—"}</span>
+            <span className="mb-dur">{a.durationTicks !== undefined ? `${ticks.toSeconds(a.durationTicks).toFixed(1)}s` : ""}</span>
             {(() => {
               const st = analysis[a.id]?.status;
               return st
@@ -55,7 +56,7 @@ export function MediaBin(): React.ReactElement {
                     className={`mb-ana st-${st}`}
                     title={analysis[a.id]!.errors.map((e) => `${e.stage}: ${e.message}`).join("\n") || st}
                     onClick={(e) => { e.stopPropagation(); if (st === "failed" || st === "partially_completed") void runAnalysis(a.id); }}
-                  >{st === "completed" ? "✓" : st === "analyzing" ? "…" : st === "pending" ? "○" : "!"}</span>
+                  >{st === "completed" ? <Icon name="check" size={10} /> : st === "analyzing" ? "…" : st === "pending" ? "·" : "!"}</span>
                 : null;
             })()}
             <button onClick={() => addToTimeline(a.id)} title="Add to timeline">+</button>

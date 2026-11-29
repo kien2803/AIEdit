@@ -8,8 +8,11 @@ as behavioral training data for future edit-assist models.
 
 - `packages/core` — project model, op vocabulary, dispatcher (undo/redo + op log)
 - `packages/engine` — playback clock, media pool, WebGL2 compositor, player
-- `packages/ui` — React + zustand: timeline, preview, inspector, media bin
+- `packages/ui` — React + zustand: timeline, preview, inspector, media bin, agent/chat panels
 - `packages/export` — project → ffmpeg filter graph → MP4 (wasm runner)
+- `packages/template` — capture selected clips → reusable templates with params/bindings/elasticity
+- `packages/media-analysis` — footage intelligence: audio peaks, frame sampling, scene detection, transcript/vision providers
+- `packages/agent` — the AI Director: analyze → plan → execute → review → revise orchestrator
 - `apps/web` — Vite app
 
 ## Develop
@@ -22,3 +25,75 @@ pnpm -r typecheck
 ```
 
 See `AGENTS.md` for architecture conventions.
+
+## Dev diary
+
+### 2026-11-10 — foundation
+
+First commit: the whole skeleton in one go. Declarative EDL model in `core`,
+append-only op log with undo/redo, WebGL2 preview in `engine`, React timeline
+UI, and `export` mapping projects to an ffmpeg filter graph.
+
+Same day, model v2 landed: keyframes with `EaseSpec` (linear/hold/bezier/spring),
+`SceneClip`/`AdjustmentClip`, edge-fade transitions, time remapping. Plus the
+export pipeline, collision handling, and audio clips.
+
+Then the template system — capture selected clips into reusable templates with
+inferred params/bindings and elasticity rules (stretch/fixed/fit), a graph
+editor, scene viewport editing, and frame-render export for timelines the
+filter graph can't express.
+
+Closed the day with silence analysis + `cut-silences`, text animators, and
+freeze/loop elasticity. Fixed redo id stability for splits along the way.
+
+### 2026-11-11 — the AI gets a seat in the room
+
+Added the AI chat panel with LLM settings (API key, provider presets) — first
+real step toward the AI-native goal. Also a built-in AIedit logo intro scene
+as a motion-graphics demo.
+
+Hardened the UI: error boundary so render crashes stop white-screening, and
+uncaught errors surface on-page instead of vanishing.
+
+CapCut-style basics went in: clipboard ops, nudge, zoom-fit, aspect presets,
+audio fades, B&W/vignette effects.
+
+Big one: the proposal review system — agent ops are proposed, the user
+accepts/rejects, and every decision is logged. Session snapshots and proposal
+events now flow into the exported corpus. The training-data flywheel starts
+spinning.
+
+### 2026-11-12 — a humbling blank page
+
+The app prebundled workspace packages and missed new exports → blank page.
+Dropped `optimizeDeps` for workspace pkgs. Note to self: stale prebundles
+break silently.
+
+### 2026-11-18 — it remembers now
+
+IndexedDB media persistence + autosave — projects and footage survive reloads.
+Image clips got thumbnails. Export/preview parity fixes so what you see is
+what you ship. LLM op validation so the model can't emit malformed edits.
+
+### 2026-11-27 — the director arrives
+
+The big push. `packages/agent` and `packages/media-analysis` exist now:
+
+- Agent runtime + autonomous editing loop: analyze → plan → execute → review →
+  revise, bounded by an orchestrator state machine. Only the orchestrator may
+  authorize ops; assist mode produces proposals instead of mutating.
+- P0–P4 hardening: correctness fixes, a tool-using planner, deeper review.
+- Media analysis pipeline: audio peaks, frame sampling, scene detection,
+  pluggable transcript/vision providers — each stage fails soft, never
+  fabricates.
+- A/B-roll crossfades, honest frame review (review checks actual rendered
+  frames), real-footage e2e verified.
+- Vision-backed semantic review + pre-run snapshot restore (a bad run can be
+  rolled back).
+- M5 multi-role planner: Media Analyst → Story Editor → Timeline Editor →
+  Quality Reviewer as sequential phases inside one orchestrator, plus version
+  snapshots.
+- AI-region review, real output audio in exports, persisted snapshots, CI.
+
+The editor can now watch footage, propose a cut, and check its own work.
+From here the loop tightens: better analysis, better plans, more review signal.

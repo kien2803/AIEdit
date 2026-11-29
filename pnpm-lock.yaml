@@ -54,6 +54,9 @@ importers:
       '@aiedit/media-analysis':
         specifier: workspace:*
         version: link:../media-analysis
+      '@aiedit/motion':
+        specifier: workspace:*
+        version: link:../motion
       '@aiedit/template':
         specifier: workspace:*
         version: link:../template
@@ -123,6 +126,25 @@ importers:
         specifier: ^2.1.8
         version: 2.1.9(@types/node@26.6.6)
 
+  packages/motion:
+    dependencies:
+      '@aiedit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@aiedit/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@aiedit/media-analysis':
+        specifier: workspace:*
+        version: link:../media-analysis
+    devDependencies:
+      typescript:
+        specifier: ~5.7.2
+        version: 5.7.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9(@types/node@26.6.6)
+
   packages/template:
     dependencies:
       '@aiedit/core':
@@ -153,6 +175,9 @@ importers:
       '@aiedit/media-analysis':
         specifier: workspace:*
         version: link:../media-analysis
+      '@aiedit/motion':
+        specifier: workspace:*
+        version: link:../motion
       '@aiedit/template':
         specifier: workspace:*
         version: link:../template

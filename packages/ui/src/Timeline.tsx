@@ -1,7 +1,8 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import type { Clip, ClipId, TimeTicks, Track } from "@aiedit/core";
-import { clampTrimDelta, clipEnd, findClip, formatTimecode, resolvePlacement, ticks } from "@aiedit/core";
+import type { Clip, ClipId, Op, TimeTicks, Track } from "@aiedit/core";
+import { clampTrimDelta, clipEnd, expandLinked, findClip, formatTimecode, resolvePlacement, ticks } from "@aiedit/core";
 import { useEditor } from "./store.js";
+import { Icon } from "./icons.jsx";
 
 type Drag =
   | { kind: "move"; clipId: ClipId; grabOffset: TimeTicks; delta: TimeTicks; trackIndex: number }
@@ -28,8 +29,13 @@ export function Timeline(): React.ReactElement {
   const addTextClip = useEditor((s) => s.addTextClip);
   const addSceneClip = useEditor((s) => s.addSceneClip);
   const addIntroScene = useEditor((s) => s.addIntroScene);
+  const addMotionGraphicScene = useEditor((s) => s.addMotionGraphicScene);
+  const addPromoVideo = useEditor((s) => s.addPromoVideo);
   const addAdjustmentClip = useEditor((s) => s.addAdjustmentClip);
   const cutSilences = useEditor((s) => s.cutSilences);
+  const linkSelection = useEditor((s) => s.linkSelection);
+  const unlinkSelection = useEditor((s) => s.unlinkSelection);
+  const addMarker = useEditor((s) => s.addMarker);
   const dropOnTimeline = useEditor((s) => s.dropOnTimeline);
   const peaks = useEditor((s) => s.peaks);
 
@@ -176,10 +182,19 @@ export function Timeline(): React.ReactElement {
         const desired = Math.max(0, loc.clip.start + drag.delta);
         const start = resolvePlacement(targetTrack, drag.clipId, desired, loc.clip.duration);
         if (start !== null && (start !== loc.clip.start || targetTrack.id !== loc.track.id)) {
-          dispatch(
-            [{ type: "clip.move", clipId: drag.clipId, start, trackId: targetTrack.id }],
-            "move clip",
-          );
+          const appliedDelta = start - loc.clip.start;
+          const ops: Op[] = [
+            { type: "clip.move", clipId: drag.clipId, start, trackId: targetTrack.id },
+          ];
+          // linked partners ride along on their own tracks
+          for (const id of expandLinked(project, [drag.clipId])) {
+            if (id === drag.clipId) continue;
+            const partner = findClip(project, id);
+            if (partner && partner.clip.start + appliedDelta >= 0) {
+              ops.push({ type: "clip.move", clipId: id, start: partner.clip.start + appliedDelta });
+            }
+          }
+          dispatch(ops, "move clip");
         }
       }
     } else if (drag.kind === "trim" && drag.delta !== 0) {
@@ -210,18 +225,34 @@ export function Timeline(): React.ReactElement {
   return (
     <div className="tl-root">
       <div className="tl-toolbar">
-        <button className={tool === "select" ? "active" : ""} onClick={() => setTool("select")} title="Select (V)">⬚</button>
-        <button className={tool === "blade" ? "active" : ""} onClick={() => setTool("blade")} title="Blade (B)">✂</button>
+        <button className={tool === "select" ? "active" : ""} onClick={() => setTool("select")} title="Select (V)" aria-label="Select tool"><Icon name="select" /></button>
+        <button className={tool === "blade" ? "active" : ""} onClick={() => setTool("blade")} title="Blade (B)" aria-label="Blade tool"><Icon name="blade" /></button>
+        <i className="tl-sep" />
         <button onClick={splitAtPlayhead} title="Split at playhead (S)">Split</button>
-        <button onClick={addTextClip} title="Add text (T)">T</button>
-        <button onClick={addSceneClip} title="Add scene (motion graphics)">⬒ Scene</button>
-        <button onClick={addIntroScene} title="Demo: AIedit logo intro animation">★ Intro</button>
+        <button onClick={addTextClip} title="Add text (T)">Text</button>
+        <button onClick={addSceneClip} title="Add scene (motion graphics)"><Icon name="scene" />Scene</button>
+        <button onClick={addIntroScene} title="Demo: AIedit logo intro animation"><Icon name="intro" />Intro</button>
+        <button onClick={addMotionGraphicScene} title="Demo: 5s kinetic title card"><Icon name="title" />Title</button>
+        <button onClick={addPromoVideo} title="Demo: 11s app promo (3 scenes)"><Icon name="promo" />Promo</button>
         <button onClick={addAdjustmentClip} title="Add adjustment layer">Adj</button>
         <button
           onClick={() => selection.length === 1 && cutSilences(selection[0]!)}
           disabled={selection.length !== 1}
           title="Cut silent ranges + ripple (silence detected on import)"
         >Cut sil</button>
+        <i className="tl-sep" />
+        <button
+          onClick={linkSelection}
+          disabled={selection.length < 2}
+          title="Link selected clips (Ctrl+L)"
+          aria-label="Link clips"
+        ><Icon name="link" /></button>
+        <button
+          onClick={unlinkSelection}
+          disabled={!selection.some((id) => findClip(project, id)?.clip.linkId)}
+          title="Unlink clips (Ctrl+Shift+L)"
+        >Unlink</button>
+        <button onClick={addMarker} title="Add marker at playhead (M)" aria-label="Add marker"><Icon name="marker" /></button>
         <span className="tl-zoom">
           <button onClick={() => setZoom(pxPerSec / 1.4)}>−</button>
           <button onClick={() => setZoom(pxPerSec * 1.4)}>+</button>
@@ -238,7 +269,7 @@ export function Timeline(): React.ReactElement {
                 className={tr.muted ? "muted" : ""}
                 onClick={() => dispatch([{ type: "track.set", trackId: tr.id, patch: { muted: !tr.muted } }], "mute track")}
                 title="Mute"
-              >{tr.muted ? "🔇" : "🔊"}</button>
+              ><Icon name={tr.muted ? "mute" : "vol"} /></button>
             </div>
           ))}
         </div>
@@ -252,6 +283,23 @@ export function Timeline(): React.ReactElement {
           <div className="tl-ruler" style={{ width: contentW, height: RULER_H }} onMouseDown={onRulerDown}>
             {tickMarks.map((m) => (
               <span key={m.t} className="tl-tick" style={{ left: ticks.toSeconds(m.t) * pxPerSec }}>
+                {m.label}
+              </span>
+            ))}
+            {(project.markers ?? []).map((m) => (
+              <span
+                key={m.id}
+                className="tl-marker"
+                style={{
+                  left: ticks.toSeconds(m.at) * pxPerSec,
+                  ...(m.color ? { color: m.color } : {}),
+                }}
+                title={`${m.label}: click to seek, double-click to remove`}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => seek(m.at)}
+                onDoubleClick={() =>
+                  dispatch([{ type: "marker.remove", markerId: m.id }], "remove marker")}
+              >
                 {m.label}
               </span>
             ))}
@@ -352,7 +400,7 @@ function ClipWave({ peaks, clip }: { peaks: number[]; clip: Clip }): React.React
       ctx.fillRect(x, mid - hh, 1, hh * 2);
     }
   });
-  return <canvas ref={ref} className="tl-wave" />;
+  return <canvas ref={ref} className="tl-wave" aria-hidden="true" />;
 }
 
 

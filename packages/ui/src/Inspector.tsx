@@ -1,6 +1,6 @@
 import React from "react";
 import type { Clip, SceneElement, Transform } from "@aiedit/core";
-import { findClip, sample, staticOf, ticks, findElementIn } from "@aiedit/core";
+import { findClip, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
 import { useEditor } from "./store.js";
@@ -24,7 +24,8 @@ export function Inspector(): React.ReactElement {
 }
 
 function Num({ label, value, onChange, step = 0.01, min, max }: {
-  label: string; value: number; onChange: (v: number) => void; step?: number; min?: number; max?: number;
+  label: string; value: number; onChange: (v: number) => void;
+  step?: number | undefined; min?: number | undefined; max?: number | undefined;
 }) {
   return (
     <label className="in-num">
@@ -40,7 +41,8 @@ function Num({ label, value, onChange, step = 0.01, min, max }: {
 }
 
 function Slider({ label, value, onChange, min = 0, max = 1, step = 0.01 }: {
-  label: string; value: number; onChange: (v: number) => void; min?: number; max?: number; step?: number;
+  label: string; value: number; onChange: (v: number) => void;
+  min?: number | undefined; max?: number | undefined; step?: number | undefined;
 }) {
   return (
     <label className="in-slider">
@@ -78,9 +80,11 @@ function ClipInspector({ clip }: { clip: Clip }) {
       {isMedia && "speed" in clip && (
         <div className="in-sec">
           <h4>Timing</h4>
-          <Num label="Speed" value={clip.speed} step={0.1}
+          <Num label={getPropSpec("clip", "speed")!.label} value={clip.speed} step={0.1}
+            min={getPropSpec("clip", "speed")!.min} max={getPropSpec("clip", "speed")!.max}
             onChange={(v) => v !== 0 && dispatch([{ type: "clip.setSpeed", clipId: clip.id, speed: v }], "set speed")} />
-          <Slider label="Gain" value={clip.gain} max={2}
+          <Slider label={getPropSpec("clip", "gain")!.label} value={clip.gain}
+            min={getPropSpec("clip", "gain")!.min} max={2}
             onChange={(v) => dispatch([{ type: "clip.set", clipId: clip.id, patch: { gain: v } }], "set gain")} />
           <Slider label="Fade in" value={ticks.toSeconds(clip.fadeIn ?? 0)} max={5} step={0.1}
             onChange={(v) => dispatch([{ type: "clip.set", clipId: clip.id, patch: { fadeIn: ticks.fromSeconds(v) } }], "fade in")} />
@@ -100,7 +104,8 @@ function ClipInspector({ clip }: { clip: Clip }) {
             value={clip.content}
             onChange={(e) => dispatch([{ type: "clip.set", clipId: clip.id, patch: { content: e.target.value } }], "edit text")}
           />
-          <Num label="Font size" value={clip.style.fontSize} step={4} min={8}
+          <Num label="Font size" value={clip.style.fontSize} step={4}
+            min={getPropSpec("textStyle", "fontSize")!.min}
             onChange={(v) => dispatch([{ type: "clip.set", clipId: clip.id, patch: { textStyle: { fontSize: v } } }], "font size")} />
           <label className="in-num">
             <span>Color</span>
@@ -122,19 +127,23 @@ function ClipInspector({ clip }: { clip: Clip }) {
         <h4>Effects</h4>
         {clip.effects.map((e) => {
           const spec = EFFECT_REGISTRY[e.type];
+          const propSpecs = propsForTarget(`effect.${e.type}`);
           return (
             <div key={e.id} className="in-effect">
               <div className="in-effect-head">
                 <span>{spec?.label ?? e.type}</span>
-                <button onClick={() => dispatch([{ type: "effect.remove", clipId: clip.id, effectId: e.id }], "remove fx")}>✕</button>
+                <button onClick={() => dispatch([{ type: "effect.remove", clipId: clip.id, effectId: e.id }], "remove fx")} aria-label="Remove effect">×</button>
               </div>
-              {spec && Object.keys(spec.defaults).map((k) => (
-                <Slider
-                  key={k} label={k} value={e.params[k] ?? spec.defaults[k]!}
-                  min={k === "contrast" || k === "saturation" ? 0 : -2} max={2}
-                  onChange={(v) => dispatch([{ type: "effect.setParam", clipId: clip.id, effectId: e.id, key: k, value: v }], "fx param")}
-                />
-              ))}
+              {spec && Object.keys(spec.defaults).map((k) => {
+                const ps = propSpecs.find((p) => p.id === k);
+                return (
+                  <Slider
+                    key={k} label={ps?.label ?? k} value={e.params[k] ?? spec.defaults[k]!}
+                    min={ps?.min ?? 0} max={ps?.max ?? 2} step={ps?.step ?? 0.01}
+                    onChange={(v) => dispatch([{ type: "effect.setParam", clipId: clip.id, effectId: e.id, key: k, value: v }], "fx param")}
+                  />
+                );
+              })}
             </div>
           );
         })}
@@ -178,25 +187,27 @@ function TransformSection({ clip, tr, setTransform }: {
           className={keyframed ? "active" : ""}
           title={keyframed ? "Keyframes on" : "Enable keyframes"}
           onClick={() => dispatch([{ type: "key.toggle", clipId: clip.id, field: "transform", keyframed: !keyframed }], "toggle keyframes")}
-        >◆</button>
+        >keys</button>
       </h4>
       {keyframed && (
         <div className="in-meta" style={{ marginBottom: 6 }}>
           <span>{keys.length} keys</span>
           {nearKey && (
             <button onClick={() => dispatch([{ type: "key.remove", clipId: clip.id, field: "transform", at: nearKey.at }], "remove key")}>
-              ✕ key here
+              Remove key here
             </button>
           )}
         </div>
       )}
-      <Num label="X" value={tr.x} step={1} onChange={(v) => write({ x: v })} />
-      <Num label="Y" value={tr.y} step={1} onChange={(v) => write({ y: v })} />
-      <Num label="Scale" value={tr.scaleX} step={0.05} min={0.01}
+      <Num label={getPropSpec("transform", "x")!.label} value={tr.x} step={1} onChange={(v) => write({ x: v })} />
+      <Num label={getPropSpec("transform", "y")!.label} value={tr.y} step={1} onChange={(v) => write({ y: v })} />
+      <Num label="Scale" value={tr.scaleX} step={getPropSpec("transform", "scaleX")!.step} min={getPropSpec("transform", "scaleX")!.min}
         onChange={(v) => write({ scaleX: v, scaleY: v })} />
       <Num label="Rotation°" value={(tr.rotation * 180) / Math.PI} step={1}
         onChange={(v) => write({ rotation: (v * Math.PI) / 180 })} />
-      <Slider label="Opacity" value={tr.opacity} onChange={(v) => write({ opacity: v })} />
+      <Slider label={getPropSpec("transform", "opacity")!.label} value={tr.opacity}
+        min={getPropSpec("transform", "opacity")!.min} max={getPropSpec("transform", "opacity")!.max}
+        onChange={(v) => write({ opacity: v })} />
     </div>
   );
 }
@@ -255,7 +266,7 @@ function SceneSection({ clipId, sceneId }: { clipId: string; sceneId: string }) 
             <button onClick={(e) => {
               e.stopPropagation();
               dispatch([{ type: "element.remove", sceneId, elementId: el.id }], "remove element");
-            }}>✕</button>
+            }}>×</button>
           </div>
         ))}
       </div>

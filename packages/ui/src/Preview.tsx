@@ -3,6 +3,7 @@ import { PreviewPlayer } from "@aiedit/engine";
 import { formatTimecode, timelineEnd } from "@aiedit/core";
 import { useEditor } from "./store.js";
 import { SceneOverlay } from "./SceneOverlay.jsx";
+import { Icon } from "./icons.jsx";
 
 export function Preview(): React.ReactElement {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -35,14 +36,14 @@ export function Preview(): React.ReactElement {
   return (
     <div className="pv-root">
       <div className="pv-stage">
-        <canvas ref={canvasRef} className="pv-canvas" />
+        <canvas ref={canvasRef} className="pv-canvas" aria-label="Video preview" />
         {engineErr && <div className="pv-err">Preview engine: {engineErr}</div>}
         <SceneOverlay />
       </div>
       <div className="pv-transport">
-        <button onClick={() => seek(0)} title="Start">⏮</button>
-        <button onClick={togglePlay} title="Play/Pause (Space)">{playing ? "⏸" : "▶"}</button>
-        <button onClick={() => seek(timelineEnd(project))} title="End">⏭</button>
+        <button onClick={() => seek(0)} title="Start" aria-label="Go to start"><Icon name="skipBack" /></button>
+        <button onClick={togglePlay} title="Play/Pause (Space)" aria-label={playing ? "Pause" : "Play"}><Icon name={playing ? "pause" : "play"} /></button>
+        <button onClick={() => seek(timelineEnd(project))} title="End" aria-label="Go to end"><Icon name="skipFwd" /></button>
         <span className="pv-tc">{formatTimecode(playhead, project.settings.fps)}</span>
       </div>
     </div>

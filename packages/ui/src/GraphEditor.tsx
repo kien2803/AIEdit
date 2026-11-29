@@ -129,6 +129,8 @@ export function GraphEditor({ clip }: { clip: Clip }): React.ReactElement | null
         ref={svgRef}
         viewBox={`0 0 ${W} ${H}`}
         className="ge-svg"
+        role="img"
+        aria-label="Keyframe curve editor"
         onMouseMove={onMouseMove}
         onMouseUp={endDrag}
         onMouseLeave={endDrag}
@@ -184,7 +186,7 @@ export function GraphEditor({ clip }: { clip: Clip }): React.ReactElement | null
             <button onClick={() => {
               dispatch([{ type: "key.remove", clipId: clip.id, field: "transform", at: keys[selKey]!.at }], "remove key");
               setSelKey(null);
-            }}>✕</button>
+            }}>×</button>
           </>
         )}
         <span className="ge-hint">dbl-click = add key</span>

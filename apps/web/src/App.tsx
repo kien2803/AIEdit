@@ -1,5 +1,5 @@
 import React, { useEffect } from "react";
-import { AgentPanel, ChatPanel, ErrorBoundary, Inspector, MediaBin, Preview, ProposalsBar, SettingsDialog, Timeline, useEditor } from "@aiedit/ui";
+import { AgentPanel, ChatPanel, ErrorBoundary, Icon, Inspector, MediaBin, Preview, ProposalsBar, SettingsDialog, Timeline, useEditor } from "@aiedit/ui";
 
 function RightPanel(): React.ReactElement {
   const [tab, setTab] = React.useState<"agent" | "inspector" | "chat">("agent");
@@ -19,7 +19,13 @@ function RightPanel(): React.ReactElement {
 
 export function App(): React.ReactElement {
   useEffect(() => {
-    void useEditor.getState().restoreSession();
+    void useEditor.getState().restoreSession().then(() => {
+      // ?demo=promo seeds the built-in app-promo scenes for a one-link demo.
+      if (new URLSearchParams(location.search).get("demo") === "promo"
+        && useEditor.getState().project.tracks.every((t) => t.clips.length === 0)) {
+        useEditor.getState().addPromoVideo();
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -34,6 +40,15 @@ export function App(): React.ReactElement {
       if (mod && e.key === "c") { e.preventDefault(); s.copySelection(); return; }
       if (mod && e.key === "v") { e.preventDefault(); s.paste(); return; }
       if (mod && e.key === "d") { e.preventDefault(); s.duplicateSelection(); return; }
+      if (mod && e.key === "l" && !e.shiftKey) { e.preventDefault(); s.linkSelection(); return; }
+      if (mod && e.key === "L" && e.shiftKey) { e.preventDefault(); s.unlinkSelection(); return; }
+      // precision edits: Alt+,. slip · Ctrl+,. slide · Shift+,. (</>) roll joint after clip
+      if (e.key === "," || e.key === "." || e.key === "<" || e.key === ">") {
+        const dt = e.key === "," || e.key === "<" ? -3000 : 3000;
+        if (e.altKey) { e.preventDefault(); s.slipSelection(dt); return; }
+        if (mod) { e.preventDefault(); s.slideSelection(dt); return; }
+        if (e.shiftKey) { e.preventDefault(); s.rollSelection(dt); return; }
+      }
       switch (e.key) {
         case " ": e.preventDefault(); s.togglePlay(); break;
         case "Delete": case "Backspace": s.deleteSelected(e.shiftKey); break;
@@ -41,6 +56,8 @@ export function App(): React.ReactElement {
         case "b": case "B": s.setTool("blade"); break;
         case "s": case "S": s.splitAtPlayhead(); break;
         case "t": case "T": s.addTextClip(); break;
+        case "m": s.addMarker(); break;
+        case "M": s.removeNearestMarker(); break;
         case "ArrowLeft": s.seek(s.playhead - (e.shiftKey ? 90000 : 3000)); break;
         case "ArrowRight": s.seek(s.playhead + (e.shiftKey ? 90000 : 3000)); break;
         case ",": s.nudgeSelection(-3000); break;
@@ -90,10 +107,10 @@ export function App(): React.ReactElement {
           <option value="1080x1080">1:1</option>
           <option value="1080x1350">4:5</option>
         </select>
-        <button onClick={() => setSettingsOpen(true)} title="AI settings">⚙</button>
-        <button onClick={exportSession} title="Export edit session log (training data)">Export log</button>
-        <button onClick={() => void exportVideo()} disabled={exportProgress !== null}>
-          {exportProgress === null ? "Export MP4" : `Exporting ${(exportProgress * 100).toFixed(0)}%`}
+        <button onClick={() => setSettingsOpen(true)} title="AI settings" aria-label="AI settings"><Icon name="gear" /></button>
+        <button onClick={exportSession} title="Export edit session log (training data)"><Icon name="log" />Log</button>
+        <button className="btn-primary" onClick={() => void exportVideo()} disabled={exportProgress !== null}>
+          <Icon name="export" />{exportProgress === null ? "Export MP4" : `${(exportProgress * 100).toFixed(0)}%`}
         </button>
       </div>
       <div className="app-bin"><MediaBin /></div>

@@ -28,7 +28,7 @@ export function TemplatesPanel(): React.ReactElement {
         >Save</button>
       </div>
       <div className="mb-list">
-        {templates.length === 0 && <div className="mb-empty">Select clips → Save</div>}
+        {templates.length === 0 && <div className="mb-empty">Select clips, then Save</div>}
         {templates.map((t) => (
           <div key={t.id}>
             <div className="mb-item">
@@ -38,7 +38,7 @@ export function TemplatesPanel(): React.ReactElement {
               <button onClick={() => { setOpenId(openId === t.id ? null : t.id); setValues({}); }}>
                 {openId === t.id ? "▾" : "Apply"}
               </button>
-              <button onClick={() => deleteTemplate(t.id)}>✕</button>
+              <button onClick={() => deleteTemplate(t.id)}>×</button>
             </div>
             {openId === t.id && tpl && (
               <div className="tp-form">
@@ -50,7 +50,7 @@ export function TemplatesPanel(): React.ReactElement {
                         value={values[p.key]?.kind === "footage" ? (values[p.key] as { assetId: string }).assetId : ""}
                         onChange={(e) => setValues({ ...values, [p.key]: e.target.value ? { kind: "footage", assetId: e.target.value } : undefined })}
                       >
-                        <option value="">— pick asset —</option>
+                        <option value="">Pick asset</option>
                         {Object.values(assets).filter((a) => a.kind !== "image").map((a) => (
                           <option key={a.id} value={a.id}>{a.name}</option>
                         ))}

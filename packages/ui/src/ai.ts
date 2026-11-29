@@ -8,7 +8,7 @@ export interface ParsedIntent {
   ops?: Op[];
   label?: string;
   /** A direct store action name — for things that need store context. */
-  action?: "split" | "deleteSelected" | "cutSilences" | "introScene" | "sceneClip" | "undo" | "redo" | "togglePlay" | "exportVideo";
+  action?: "split" | "deleteSelected" | "cutSilences" | "introScene" | "motionGraphic" | "promoVideo" | "sceneClip" | "motionBrief" | "undo" | "redo" | "togglePlay" | "exportVideo";
 }
 
 /**
@@ -28,7 +28,13 @@ export function parsePrompt(text: string, s: EditorSnapshot): ParsedIntent {
   if (/split|cắt tại playhead|chia đôi/.test(t)) {
     return { reply: "Splitting all clips at playhead", action: "split" };
   }
+  // creative brief → motion director pipeline (must beat the "intro" preset below)
+  if (/^brief[:\s]|kinetic|typography|thiết kế|design (a|an|the)|create (a|an|the).*(intro|title|animation|reveal|sequence|graphic)|tạo (một |mẫu )?(intro|animation)|elegant|premium|cinematic title/.test(t)) {
+    return { reply: "Running the motion director on this brief…", action: "motionBrief" };
+  }
   if (/intro|logo/.test(t)) return { reply: "Adding the AIedit intro scene", action: "introScene" };
+  if (/promo|giới thiệu|quảng cáo|advert/.test(t)) return { reply: "Building the 11s app promo (3 scenes)", action: "promoVideo" };
+  if (/motion|graphic|đồ họa|title card/.test(t)) return { reply: "Adding the motion-graphic title card", action: "motionGraphic" };
   if (/scene/.test(t)) return { reply: "Adding a blank scene clip", action: "sceneClip" };
   if (/silence|im lặng|cắt im/.test(t)) {
     if (s.selection.length !== 1) return { reply: "Select one media clip first, then I can cut its silent ranges." };
@@ -69,6 +75,7 @@ export function parsePrompt(text: string, s: EditorSnapshot): ParsedIntent {
   return {
     reply:
       "I can do: play/pause, split, delete, undo/redo, export, " +
-      '"speed 2", "text Hello", intro, scene, "cut silences" (select a clip first).',
+      '"speed 2", "text Hello", intro, "motion graphic", promo, scene, "cut silences" (select a clip first), ' +
+      'or a creative brief like "brief: elegant kinetic typography intro".',
   };
 }

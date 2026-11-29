@@ -14,6 +14,7 @@
     "@aiedit/export": "workspace:*",
     "@aiedit/template": "workspace:*",
     "@aiedit/media-analysis": "workspace:*",
+    "@aiedit/motion": "workspace:*",
     "@aiedit/agent": "workspace:*"
   },
   "peerDependencies": {

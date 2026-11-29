@@ -18,12 +18,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): React.Reac
       <div className="sd-dialog" onClick={(e) => e.stopPropagation()}>
         <h3>AI Settings</h3>
         <p className="sd-note">
-          OpenAI-compatible endpoint. Key stays in localStorage — browser calls the API directly.
+          OpenAI-compatible endpoint. Key stays in localStorage; the browser calls the API directly.
         </p>
         {form.apiKey && !form.baseURL.includes("localhost") && !form.baseURL.includes("127.0.0.1") && (
           <p className="sd-warn">
-            ⚠ Privacy: prompts include a summary of your project (asset names, track layout,
-            playhead). That data is sent to <strong>{form.baseURL || "the configured endpoint"}</strong> —
+            Privacy: prompts include a summary of your project (asset names, track layout,
+            playhead). That data is sent to <strong>{form.baseURL || "the configured endpoint"}</strong>,
             never to us. Generated ops are validated before they can touch your timeline.
           </p>
         )}
@@ -46,7 +46,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }): React.Reac
         <label className="in-num"><span>API key</span>
           <input type="password" value={form.apiKey} onChange={(e) => setForm({ ...form, apiKey: e.target.value })} placeholder="sk-..." />
         </label>
-        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+        <div className="sd-actions">
           <button onClick={() => { setForm({ baseURL: "", model: "", apiKey: "" }); setLLM({ baseURL: "", model: "", apiKey: "" }); }}>Clear</button>
           <button onClick={() => { setLLM(form); onClose(); }}>Save</button>
         </div>

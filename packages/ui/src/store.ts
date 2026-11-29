@@ -6,6 +6,7 @@ import {
   findClip, makeScene, makeSceneClip, makeShapeElement, makeSceneTextElement,
   makeAdjustmentClip, newId, resolvePlacement, rippleDeleteOps, sec, serializeProject,
   timelineEnd, ticks, validateOps,
+  expandLinked, rollEditOps, slideEditOps, slipEditOps,
 } from "@aiedit/core";
 import { PreviewPlayer } from "@aiedit/engine";
 import { buildExportPlan, buildFramePlan, needsFrameRender, WasmRunner } from "@aiedit/export";
@@ -20,9 +21,10 @@ import {
   type AssetAnalysis, type AnalysisCache,
 } from "@aiedit/media-analysis";
 import {
-  HeuristicPlanner, MultiRolePlanner, Orchestrator,
+  HeuristicDirector, HeuristicPlanner, LLMDirector, MultiRolePlanner, Orchestrator,
   type AgentContext, type AgentMode, type AgentRun, type ModelClient,
 } from "@aiedit/agent";
+import { CreativeMemory, type PreferenceProfile } from "@aiedit/motion";
 
 export type Tool = "select" | "blade";
 
@@ -88,8 +90,20 @@ interface EditorState {
   addSceneClip(): void;
   addAdjustmentClip(): void;
   addIntroScene(): void;
+  addMotionGraphicScene(): void;
+  addPromoVideo(): void;
   splitAtPlayhead(): void;
   deleteSelected(ripple?: boolean): void;
+  /** Markers on the timeline ruler. */
+  addMarker(): void;
+  removeNearestMarker(): void;
+  /** Link/unlink selected clips so they move/trim/delete together (A/V). */
+  linkSelection(): void;
+  unlinkSelection(): void;
+  /** Precision edits: media-window slip / neighbor-absorbing slide / joint roll. */
+  slipSelection(dt: TimeTicks): void;
+  slideSelection(dt: TimeTicks): void;
+  rollSelection(dt: TimeTicks): void;
   cutSilences(clipId: ClipId): void;
   newProject(): void;
   saveTemplate(name: string): void;
@@ -99,6 +113,12 @@ interface EditorState {
   rejectProposal(id: string): void;
   setAgentMode(mode: AgentMode | "manual"): void;
   runAgent(goal: string): Promise<void>;
+  /** Creative pipeline: brief → MotionDesignBlueprint → scenes → critique → revise. */
+  runMotionBrief(brief: string): Promise<void>;
+  /** Learned taste profile (creative memory) — derived from recorded events. */
+  memoryProfile: PreferenceProfile;
+  /** Forget all learned preferences. */
+  resetCreativeMemory(): void;
   pauseAgent(): void;
   resumeAgent(): void;
   cancelAgent(): void;
@@ -120,6 +140,16 @@ interface EditorState {
 let clipboard: import("@aiedit/core").Clip[] = [];
 
 const AUTOSAVE_KEY = "aiedit.autosave.v1";
+const MEMORY_KEY = "aiedit.creative-memory.v1";
+
+/** Creative memory — learned taste, persisted separately from the project. */
+const creativeMemory = (() => {
+  try { return CreativeMemory.deserialize(localStorage.getItem(MEMORY_KEY) ?? "{}"); }
+  catch { return new CreativeMemory(); }
+})();
+function persistMemory(): void {
+  try { localStorage.setItem(MEMORY_KEY, creativeMemory.serialize()); } catch { /* */ }
+}
 
 /** Live orchestrator — one run at a time (single writer on the timeline). */
 let agentOrch: Orchestrator | null = null;
@@ -213,6 +243,34 @@ export const useEditor = create<EditorState>((set, get) => {
     scheduleAutosave();
   };
 
+  /**
+   * AgentContext shared by both agent pipelines (edit + motion):
+   * validated applyOps, on-demand analysis, preview-frame + audio sampling.
+   * `label` seeds the proposal title in assist mode.
+   */
+  const makeAgentCtx = (label: string): AgentContext => ({
+    getProject: () => get().project,
+    getAnalysis: (assetId) => get().analysis[assetId] ?? null,
+    analyze: async (assetId) => {
+      await get().runAnalysis(assetId);
+      return get().analysis[assetId] ?? null;
+    },
+    applyOps: (ops, opLabel, mode) => {
+      const check = validateOps(get().project, ops);
+      if (!check.ok) throw new Error(check.issues[0]?.message ?? "invalid ops");
+      if (mode === "assist") {
+        return { applied: ops.length, proposalId: get().proposeOps(ops, `Agent plan: ${label.slice(0, 60)}`, opLabel) };
+      }
+      get().dispatch(ops, opLabel);
+      return { applied: ops.length };
+    },
+    renderFrame: (t) => {
+      const p = get().player;
+      return p ? p.sampleFrame(t) : Promise.resolve(null);
+    },
+    newId,
+  });
+
   return {
     dispatcher,
     project: dispatcher.project,
@@ -248,6 +306,21 @@ export const useEditor = create<EditorState>((set, get) => {
         selection: s.selection,
         activeTool: s.tool,
       });
+      // creative memory: manual element.set tweaks on scene elements are
+      // taste signals (not while an agent run is applying its own fixes)
+      if (!get().agentBusy) {
+        let learned = false;
+        for (const op of ops) {
+          if (op.type === "element.set" && op.patch && typeof op.patch === "object") {
+            const keys = Object.keys(op.patch).filter((k) => ["fontSize", "color", "fill", "transform", "start", "end"].includes(k));
+            if (keys.length) {
+              creativeMemory.record({ type: "param-override", at: Date.now(), sceneId: op.sceneId, elementId: op.elementId, patch: op.patch as Record<string, unknown> });
+              learned = true;
+            }
+          }
+        }
+        if (learned) { persistMemory(); set({ memoryProfile: creativeMemory.profile() }); }
+      }
       get().player?.renderFrame();
       scheduleAutosave();
     },
@@ -309,13 +382,63 @@ export const useEditor = create<EditorState>((set, get) => {
 
     nudgeSelection: (dt) => {
       const s = get();
-      const ops: Op[] = s.selection.flatMap((id) => {
+      const ops: Op[] = expandLinked(s.project, s.selection).flatMap((id) => {
         const loc = findClip(s.project, id);
         return loc && loc.clip.start + dt >= 0
           ? [{ type: "clip.move", clipId: id, start: loc.clip.start + dt } as Op]
           : [];
       });
       if (ops.length) s.dispatch(ops, "nudge");
+    },
+
+    addMarker: () => {
+      const s = get();
+      const n = (s.project.markers?.length ?? 0) + 1;
+      s.dispatch(
+        [{ type: "marker.add", marker: { id: newId("mk"), at: s.playhead, label: `M${n}` } }],
+        "add marker",
+      );
+    },
+    removeNearestMarker: () => {
+      const s = get();
+      const ms = s.project.markers ?? [];
+      if (!ms.length) return;
+      const nearest = ms.reduce((a, b) =>
+        Math.abs(b.at - s.playhead) < Math.abs(a.at - s.playhead) ? b : a);
+      s.dispatch([{ type: "marker.remove", markerId: nearest.id }], "remove marker");
+    },
+    linkSelection: () => {
+      const s = get();
+      if (s.selection.length < 2) return;
+      s.dispatch(
+        [{ type: "clip.link", clipIds: s.selection, linkId: newId("link") }],
+        "link clips",
+      );
+    },
+    unlinkSelection: () => {
+      const s = get();
+      if (!s.selection.length) return;
+      s.dispatch(
+        [{ type: "clip.unlink", clipIds: expandLinked(s.project, s.selection) }],
+        "unlink clips",
+      );
+    },
+    slipSelection: (dt) => {
+      const s = get();
+      const ops = expandLinked(s.project, s.selection).flatMap(
+        (id) => slipEditOps(s.project, id, dt),
+      );
+      if (ops.length) s.dispatch(ops, "slip");
+    },
+    slideSelection: (dt) => {
+      const s = get();
+      const ops = s.selection.flatMap((id) => slideEditOps(s.project, id, dt));
+      if (ops.length) s.dispatch(ops, "slide");
+    },
+    rollSelection: (dt) => {
+      const s = get();
+      const ops = s.selection.flatMap((id) => rollEditOps(s.project, id, dt));
+      if (ops.length) s.dispatch(ops, "roll");
     },
 
     seek: (t) => {
@@ -493,8 +616,8 @@ export const useEditor = create<EditorState>((set, get) => {
       scene.elements.push(makeShapeElement({
         name: "Mark", shape: "rect", fill: ACCENT, w: 220, h: 220, cornerRadius: 48,
         transform: { keys: [
-          { at: 0, value: { x: 0, y: -60, scaleX: 0.2, scaleY: 0.2, rotation: -0.5, opacity: 0 }, ease: { kind: "linear" } },
-          { at: sec(0.9), value: { x: 0, y: -60, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "spring", stiffness: 140, damping: 9 } },
+          { at: 0, value: { x: 0, y: -60, scaleX: 0.2, scaleY: 0.2, rotation: -0.5, opacity: 0 }, ease: { kind: "spring", stiffness: 140, damping: 9 } },
+          { at: sec(0.9), value: { x: 0, y: -60, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
         ] },
       }));
 
@@ -510,8 +633,8 @@ export const useEditor = create<EditorState>((set, get) => {
       scene.elements.push(makeShapeElement({
         name: "Underline", shape: "rect", fill: ACCENT, w: 560, h: 10, cornerRadius: 5,
         transform: { keys: [
-          { at: sec(1.1), value: { x: -280, y: 220, scaleX: 0, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
-          { at: sec(1.55), value: { x: 0, y: 220, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "bezier", cx1: 0, cy1: 0, cx2: 0.58, cy2: 1 } },
+          { at: sec(1.1), value: { x: -280, y: 220, scaleX: 0, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "bezier", cx1: 0, cy1: 0, cx2: 0.58, cy2: 1 } },
+          { at: sec(1.55), value: { x: 0, y: 220, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
         ] },
       }));
 
@@ -532,6 +655,263 @@ export const useEditor = create<EditorState>((set, get) => {
       ops.push({ type: "scene.upsert", scene }, { type: "clip.add", trackId: track.id, clip });
       s.dispatch(ops, "add intro scene");
       set({ selection: [clip.id] });
+    },
+
+    /**
+     * Demo motion graphic — 5s kinetic title card: spring orbs, per-char
+     * headline, underline wipe, particle burst, edge transitions.
+     */
+    addMotionGraphicScene: () => {
+      const s = get();
+      const ops: Op[] = [];
+      let track = s.project.tracks.find((t) => t.kind === "video");
+      if (!track) {
+        track = createTrack("video", "V1", newId("track"));
+        ops.push({ type: "track.add", track });
+      }
+      const dur = sec(5);
+      const scene = makeScene({ duration: dur, name: "Title card" });
+      const ACCENT = "#4f8cff";
+      const SPRING = { kind: "spring", stiffness: 120, damping: 11 } as const;
+
+      // backdrop
+      scene.elements.push(makeShapeElement({
+        name: "Backdrop", shape: "rect", fill: "#0e1116", w: 1920, h: 1080, end: dur,
+      }));
+
+      // accent orbs — off-corner, spring-scale in
+      scene.elements.push(makeShapeElement({
+        name: "Orb A", shape: "ellipse", fill: ACCENT, w: 340, h: 340,
+        start: sec(0.15), end: dur,
+        transform: { keys: [
+          { at: 0, value: { x: 760, y: -330, scaleX: 0, scaleY: 0, rotation: 0, opacity: 0.28 }, ease: SPRING },
+          { at: sec(0.7), value: { x: 760, y: -330, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0.28 }, ease: { kind: "linear" } },
+        ] },
+      }));
+      scene.elements.push(makeShapeElement({
+        name: "Orb B", shape: "ellipse", fill: ACCENT, w: 220, h: 220,
+        start: sec(0.3), end: dur,
+        transform: { keys: [
+          { at: 0, value: { x: -800, y: 350, scaleX: 0, scaleY: 0, rotation: 0, opacity: 0.18 }, ease: SPRING },
+          { at: sec(0.7), value: { x: -800, y: 350, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0.18 }, ease: { kind: "linear" } },
+        ] },
+      }));
+
+      // particle burst behind the headline
+      scene.elements.push({
+        kind: "emitter",
+        id: newId("el"), name: "Burst",
+        start: sec(1.6), end: dur,
+        transform: { static: { x: 0, y: -30, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+        enabled: true,
+        particle: {
+          rate: 110, lifetime: 1.3, speed: 420, spread: Math.PI * 2,
+          direction: -Math.PI / 2, size: 4, color: ACCENT, gravity: 300,
+        },
+      });
+
+      // kicker — letterspaced via spaced content, chars rise
+      scene.elements.push(makeSceneTextElement({
+        name: "Kicker", content: "A I E D I T",
+        start: sec(0.3), end: dur,
+        style: { fontFamily: "sans-serif", fontSize: 46, color: ACCENT, align: "center" },
+        transform: { static: { x: 0, y: -200, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+        animators: [{ selector: "chars", range: [0, 0.25], animate: { y: 30, opacity: 0 } }],
+      }));
+
+      // headline — per-char rise + slight rotation settle
+      scene.elements.push(makeSceneTextElement({
+        name: "Headline", content: "MOTION GRAPHIC",
+        start: sec(0.55), end: dur,
+        style: { fontFamily: "sans-serif", fontSize: 150, color: "#ffffff", align: "center" },
+        transform: { static: { x: 0, y: -30, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+        animators: [{ selector: "chars", range: [0, 0.3], animate: { y: 90, rotation: 0.2, opacity: 0 } }],
+      }));
+
+      // underline — left→right scaleX wipe
+      scene.elements.push(makeShapeElement({
+        name: "Underline", shape: "rect", fill: ACCENT, w: 640, h: 12, cornerRadius: 6,
+        start: sec(1.9), end: dur,
+        transform: { keys: [
+          { at: 0, value: { x: -320, y: 90, scaleX: 0, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "bezier", cx1: 0, cy1: 0, cx2: 0.58, cy2: 1 } },
+          { at: sec(0.45), value: { x: 0, y: 90, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+        ] },
+      }));
+
+      // subline — fade up
+      scene.elements.push(makeSceneTextElement({
+        name: "Sub", content: "một đoạn video ngắn",
+        start: sec(2.2), end: dur,
+        style: { fontFamily: "sans-serif", fontSize: 56, color: "#9db8e8", align: "center" },
+        transform: { keys: [
+          { at: 0, value: { x: 0, y: 200, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0 }, ease: { kind: "bezier", cx1: 0, cy1: 0, cx2: 0.58, cy2: 1 } },
+          { at: sec(0.5), value: { x: 0, y: 190, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+        ] },
+      }));
+
+      const clip = makeSceneClip({ sceneId: scene.id, start: s.playhead, duration: dur });
+      clip.transitions = {
+        in: { type: "fade", duration: sec(0.3) },
+        out: { type: "dip-black", duration: sec(0.6) },
+      };
+      ops.push({ type: "scene.upsert", scene }, { type: "clip.add", trackId: track.id, clip });
+      s.dispatch(ops, "add motion graphic");
+      set({ selection: [clip.id] });
+    },
+
+    /**
+     * Demo app promo — three scenes (~11s) placed back-to-back:
+     * hook (logo + tagline) → feature list → outro CTA. Edge fades between.
+     */
+    addPromoVideo: () => {
+      const s = get();
+      const ops: Op[] = [];
+      let track = s.project.tracks.find((t) => t.kind === "video");
+      if (!track) {
+        track = createTrack("video", "V1", newId("track"));
+        ops.push({ type: "track.add", track });
+      }
+      const ACCENT = "#4f8cff";
+      const BG = "#0e1116";
+      const MUTED = "#9db8e8";
+      const SPRING = { kind: "spring", stiffness: 120, damping: 11 } as const;
+      const OUT = { kind: "bezier", cx1: 0, cy1: 0, cx2: 0.58, cy2: 1 } as const;
+      const D1 = sec(3), D2 = sec(4.5), D3 = sec(3.5);
+
+      // ---- Scene 1: hook -------------------------------------------------
+      const hook = makeScene({ duration: D1, name: "Promo · hook" });
+      hook.elements.push(
+        makeShapeElement({ name: "Backdrop", shape: "rect", fill: BG, w: 1920, h: 1080, end: D1 }),
+        makeShapeElement({
+          name: "Orb", shape: "ellipse", fill: ACCENT, w: 380, h: 380,
+          start: sec(0.1), end: D1,
+          transform: { keys: [
+            { at: 0, value: { x: 720, y: -320, scaleX: 0, scaleY: 0, rotation: 0, opacity: 0.25 }, ease: SPRING },
+            { at: sec(0.7), value: { x: 720, y: -320, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0.25 }, ease: { kind: "linear" } },
+          ] },
+        }),
+        makeShapeElement({
+          name: "Mark", shape: "rect", fill: ACCENT, w: 190, h: 190, cornerRadius: 44,
+          transform: { keys: [
+            { at: 0, value: { x: 0, y: -110, scaleX: 0.2, scaleY: 0.2, rotation: -0.5, opacity: 0 }, ease: { kind: "spring", stiffness: 140, damping: 9 } },
+            { at: sec(0.8), value: { x: 0, y: -110, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+          ] },
+        }),
+        makeSceneTextElement({
+          name: "Wordmark", content: "AIEdit",
+          start: sec(0.4), end: D1,
+          style: { fontFamily: "sans-serif", fontSize: 150, color: "#ffffff", align: "center" },
+          transform: { static: { x: 0, y: 110, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+          animators: [{ selector: "chars", range: [0, 0.35], animate: { y: 70, opacity: 0 } }],
+        }),
+        makeSceneTextElement({
+          name: "Tagline", content: "trình dựng video AI-native",
+          start: sec(1.5), end: D1,
+          style: { fontFamily: "sans-serif", fontSize: 52, color: MUTED, align: "center" },
+          transform: { keys: [
+            { at: 0, value: { x: 0, y: 240, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0 }, ease: OUT },
+            { at: sec(0.5), value: { x: 0, y: 230, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+          ] },
+        }),
+      );
+
+      // ---- Scene 2: features ---------------------------------------------
+      const feats = makeScene({ duration: D2, name: "Promo · features" });
+      feats.elements.push(
+        makeShapeElement({ name: "Backdrop", shape: "rect", fill: BG, w: 1920, h: 1080, end: D2 }),
+        makeSceneTextElement({
+          name: "Header", content: "Tại sao AIEdit?",
+          start: sec(0.1), end: D2,
+          style: { fontFamily: "sans-serif", fontSize: 68, color: ACCENT, align: "left" },
+          transform: { keys: [
+            { at: 0, value: { x: -720, y: -340, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0 }, ease: OUT },
+            { at: sec(0.45), value: { x: -680, y: -340, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+          ] },
+        }),
+      );
+      const rows = [
+        "Mọi thao tác là một operation được ghi lại",
+        "Preview WebGL2 theo thời gian thực",
+        "AI Director: phân tích → lên kế hoạch → dựng",
+      ];
+      rows.forEach((text, i) => {
+        const y = -160 + i * 160;
+        const t0 = sec(0.7 + i * 0.9);
+        feats.elements.push(
+          makeShapeElement({
+            name: `Bullet ${i + 1}`, shape: "rect", fill: ACCENT, w: 44, h: 44, cornerRadius: 10,
+            start: t0, end: D2,
+            transform: { keys: [
+              { at: 0, value: { x: -700, y, scaleX: 0, scaleY: 0, rotation: 0, opacity: 1 }, ease: SPRING },
+              { at: sec(0.35), value: { x: -700, y, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+            ] },
+          }),
+          makeSceneTextElement({
+            name: `Row ${i + 1}`, content: text,
+            start: t0, end: D2,
+            style: { fontFamily: "sans-serif", fontSize: 54, color: "#ffffff", align: "left" },
+            transform: { keys: [
+              { at: 0, value: { x: -700, y, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0 }, ease: OUT },
+              { at: sec(0.4), value: { x: -640, y, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+            ] },
+          }),
+        );
+      });
+
+      // ---- Scene 3: outro -------------------------------------------------
+      const outro = makeScene({ duration: D3, name: "Promo · outro" });
+      outro.elements.push(
+        makeShapeElement({ name: "Backdrop", shape: "rect", fill: BG, w: 1920, h: 1080, end: D3 }),
+        {
+          kind: "emitter",
+          id: newId("el"), name: "Burst",
+          start: sec(1.0), end: D3,
+          transform: { static: { x: 0, y: -40, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+          enabled: true,
+          particle: {
+            rate: 120, lifetime: 1.4, speed: 400, spread: Math.PI * 2,
+            direction: -Math.PI / 2, size: 4, color: ACCENT, gravity: 280,
+          },
+        },
+        makeSceneTextElement({
+          name: "Big", content: "AIEdit",
+          start: sec(0.2), end: D3,
+          style: { fontFamily: "sans-serif", fontSize: 180, color: "#ffffff", align: "center" },
+          transform: { static: { x: 0, y: -40, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+          animators: [{ selector: "chars", range: [0, 0.4], animate: { y: 80, opacity: 0 } }],
+        }),
+        makeShapeElement({
+          name: "Underline", shape: "rect", fill: ACCENT, w: 560, h: 12, cornerRadius: 6,
+          start: sec(1.4), end: D3,
+          transform: { keys: [
+            { at: 0, value: { x: -280, y: 100, scaleX: 0, scaleY: 1, rotation: 0, opacity: 1 }, ease: OUT },
+            { at: sec(0.45), value: { x: 0, y: 100, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+          ] },
+        }),
+        makeSceneTextElement({
+          name: "CTA", content: "open source · ai-native",
+          start: sec(1.9), end: D3,
+          style: { fontFamily: "sans-serif", fontSize: 50, color: MUTED, align: "center" },
+          transform: { keys: [
+            { at: 0, value: { x: 0, y: 210, scaleX: 1, scaleY: 1, rotation: 0, opacity: 0 }, ease: OUT },
+            { at: sec(0.5), value: { x: 0, y: 200, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 }, ease: { kind: "linear" } },
+          ] },
+        }),
+      );
+
+      // ---- place the three scenes back-to-back ---------------------------
+      const fade = { type: "fade", duration: sec(0.3) } as const;
+      let at = s.playhead;
+      const clipIds: string[] = [];
+      for (const scene of [hook, feats, outro]) {
+        const clip = makeSceneClip({ sceneId: scene.id, start: at, duration: scene.duration });
+        clip.transitions = { in: fade, out: fade };
+        clipIds.push(clip.id);
+        ops.push({ type: "scene.upsert", scene }, { type: "clip.add", trackId: track.id, clip });
+        at += scene.duration;
+      }
+      s.dispatch(ops, "add app promo");
+      set({ selection: [clipIds[0]!] });
     },
 
     addAdjustmentClip: () => {
@@ -641,28 +1021,7 @@ export const useEditor = create<EditorState>((set, get) => {
       };
       set({ agentBusy: true, snapshots: [preRun, ...get().snapshots].slice(0, 8) });
       void putSnapshot(preRun).catch(() => {});
-      const agentCtx: AgentContext = {
-        getProject: () => get().project,
-        getAnalysis: (assetId) => get().analysis[assetId] ?? null,
-        analyze: async (assetId) => {
-          await get().runAnalysis(assetId);
-          return get().analysis[assetId] ?? null;
-        },
-        applyOps: (ops, label, mode) => {
-          const check = validateOps(get().project, ops);
-          if (!check.ok) throw new Error(check.issues[0]?.message ?? "invalid ops");
-          if (mode === "assist") {
-            return { applied: ops.length, proposalId: get().proposeOps(ops, `Agent plan: ${goal.slice(0, 60)}`, label) };
-          }
-          get().dispatch(ops, label);
-          return { applied: ops.length };
-        },
-        renderFrame: (t) => {
-          const p = get().player;
-          return p ? p.sampleFrame(t) : Promise.resolve(null);
-        },
-        newId,
-      };
+      const agentCtx: AgentContext = makeAgentCtx(goal);
       if (get().llm.apiKey) {
         agentCtx.describeFrames = (frames, opts) =>
           new OpenAIVision({ baseURL: get().llm.baseURL, apiKey: get().llm.apiKey, model: get().llm.model })
@@ -745,6 +1104,49 @@ export const useEditor = create<EditorState>((set, get) => {
         agentOrch = null;
         set({ agentBusy: false });
       }
+    },
+
+    /**
+     * Motion pipeline — brief → blueprint → compile → critique → revise.
+     * Same run lifecycle and mode semantics as runAgent; no media analysis
+     * (motion scenes are generated, not assembled from footage).
+     */
+    runMotionBrief: async (brief) => {
+      if (agentOrch || !brief.trim()) return;
+      const preRun = {
+        id: newId("snap"), label: `Before motion: ${brief.slice(0, 40)}`, at: Date.now(),
+        project: JSON.parse(JSON.stringify(get().project)) as Project,
+      };
+      set({ agentBusy: true, snapshots: [preRun, ...get().snapshots].slice(0, 8) });
+      void putSnapshot(preRun).catch(() => {});
+      const agentCtx: AgentContext = makeAgentCtx(brief);
+      const cfg = get().llm;
+      const director = cfg.apiKey ? new LLMDirector(modelClientFor(cfg)) : new HeuristicDirector();
+      const uiMode = get().agentMode;
+      const mode: AgentMode = uiMode === "manual" ? "autopilot" : uiMode;
+      agentOrch = new Orchestrator({
+        ctx: agentCtx, planner: new HeuristicPlanner(), director,
+        onEvent: (run) => set({ agentRun: { ...run, history: [...run.history], toolCalls: [...run.toolCalls] } }),
+      });
+      try {
+        const run = await agentOrch.startMotion(brief, mode, { memory: creativeMemory.profile() });
+        // accepted output = taste signal — recorded, persisted, retrievable
+        if (run.status === "completed" && run.blueprint) {
+          creativeMemory.record({ type: "accept", at: Date.now(), brief, blueprint: run.blueprint });
+          persistMemory();
+          set({ memoryProfile: creativeMemory.profile() });
+        }
+      } finally {
+        agentOrch = null;
+        set({ agentBusy: false });
+      }
+    },
+
+    memoryProfile: creativeMemory.profile(),
+    resetCreativeMemory: () => {
+      creativeMemory.reset();
+      persistMemory();
+      set({ memoryProfile: creativeMemory.profile() });
     },
 
     pauseAgent: () => agentOrch?.pause(),
@@ -842,9 +1244,10 @@ export const useEditor = create<EditorState>((set, get) => {
 
     deleteSelected: (ripple = false) => {
       const s = get();
+      const ids = expandLinked(s.project, s.selection);
       const ops = ripple
-        ? rippleDeleteOps(s.project.tracks, s.selection)
-        : (s.selection.map((id) => ({ type: "clip.remove", clipId: id })) as Op[]);
+        ? rippleDeleteOps(s.project.tracks, ids)
+        : (ids.map((id) => ({ type: "clip.remove", clipId: id })) as Op[]);
       if (ops.length) {
         s.dispatch(ops, ripple ? "ripple delete" : "delete");
         set({ selection: [] });

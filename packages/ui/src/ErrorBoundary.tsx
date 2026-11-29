@@ -17,7 +17,7 @@ export class ErrorBoundary extends React.Component<
   render() {
     if (this.state.error) {
       return (
-        <pre style={{ padding: 24, color: "#ff8080", whiteSpace: "pre-wrap", font: "12px monospace" }}>
+        <pre className="eb-pre">
           {String(this.state.error?.stack ?? this.state.error)}
         </pre>
       );
