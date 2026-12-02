@@ -113,6 +113,53 @@ export async function reviewEdit(
     }
   }
 
+  // --- sequence continuity (Phase 5): the edit is a sequence, not slides ---
+  // 1) transition repetition — same presentation chained 3+ times reads as
+  //    a template, not a choice. Per-track on AI tracks.
+  for (const t of vTracks) {
+    const incoming = new Map<string, string>();
+    for (const tr of t.transitions ?? []) incoming.set(tr.bId, tr.presentation);
+    const sorted = [...t.clips].sort((a, b) => a.start - b.start);
+    let run = 0, lastPres = "";
+    for (const c of sorted) {
+      const pres = incoming.get(c.id) ?? "";
+      if (pres && pres === lastPres) run++; else run = 1;
+      lastPres = pres;
+      if (run === 3) {
+        issues.push({ kind: "consistency", severity: "warn", at: c.start,
+          message: `"${pres}" transition used on 3 consecutive clips — vary the join or use hard cuts` });
+      }
+    }
+  }
+  // 2) same-scene reuse — identical sceneId on 3+ adjacent scene clips = visual monotony
+  if (vTracks.length) {
+    const sorted = [...clips].sort((a, b) => a.start - b.start);
+    let run = 1;
+    for (let i = 1; i < sorted.length; i++) {
+      const a = sorted[i - 1]!, b = sorted[i]!;
+      run = a.kind === "scene" && b.kind === "scene" && a.sceneId === b.sceneId ? run + 1 : 1;
+      if (run === 3) {
+        issues.push({ kind: "consistency", severity: "warn", at: b.start,
+          message: `same scene reused on 3 consecutive clips — vary composition or preset` });
+      }
+    }
+  }
+  // 3) music coverage — plan asked for music; measure actual audio-bed coverage of the AI region
+  if (plan.audio?.musicAssetId && regionEnd > regionStart) {
+    const aClips = (aTrack?.clips ?? []).filter((c) => c.kind === "audio" && (c.gain ?? 1) > 0);
+    let covered = 0, cur = -1;
+    for (const c of [...aClips].sort((x, y) => x.start - y.start)) {
+      const s = Math.max(c.start, cur), e = Math.min(c.start + c.duration, regionEnd);
+      if (e > s) covered += e - s;
+      cur = Math.max(cur, e);
+    }
+    const pct = covered / (regionEnd - regionStart);
+    if (pct < 0.4) {
+      issues.push({ kind: "music_missing", severity: "warn",
+        message: `music bed covers only ${(pct * 100) | 0}% of the AI region — loop it or extend the bed` });
+    }
+  }
+
   // --- format ---
   if (p.settings.width !== plan.format.width || p.settings.height !== plan.format.height) {
     issues.push({ kind: "format", severity: "warn", message: `canvas ${p.settings.width}×${p.settings.height} ≠ plan ${plan.format.width}×${plan.format.height}` });

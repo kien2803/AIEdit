@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@aiedit/assets": "workspace:*",
     "@aiedit/core": "workspace:*",
     "@aiedit/media-analysis": "workspace:*",
     "@aiedit/motion": "workspace:*",

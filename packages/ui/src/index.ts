@@ -10,5 +10,6 @@ export { SettingsDialog } from "./SettingsDialog.jsx";
 export { ErrorBoundary } from "./ErrorBoundary.jsx";
 export { ProposalsBar } from "./ProposalsBar.jsx";
 export { AgentPanel } from "./AgentPanel.jsx";
+export { AssetsPanel } from "./AssetsPanel.jsx";
 export { Icon } from "./icons.jsx";
 export type { IconName } from "./icons.jsx";

@@ -26,8 +26,53 @@ pnpm -r typecheck
 ```
 
 See `AGENTS.md` for architecture conventions, `docs/arch-research.md` for
-the HyperFrames/Remotion comparative study + phase map, and
-`docs/editing-roadmap.md` for the CapCut-capability milestone plan.
+the HyperFrames/Remotion comparative study + phase map,
+`docs/editing-roadmap.md` for the CapCut-capability milestone plan, and
+`docs/motion-brain.md` for the motion-design pipeline plan.
+
+## Where it stands
+
+Verified against the tree at HEAD — 175 tests passing across 6 packages,
+CI green (typecheck + test + web build on push/PR).
+
+- **Timeline editing** — full op vocabulary with inverses: split/trim/move,
+  ripple delete + ripple insert, slip/slide/roll edits, linked clips,
+  markers, clipboard/duplicate, nudge, multi-track with mute/lock/reorder.
+- **Compositing** — scenes (nested compositions: shape/text/footage/group/
+  emitter elements), adjustment layers, `Keyframed<Transform>` with
+  `EaseSpec` (linear/hold/bezier/spring) + graph editor, text animators,
+  edge fades + first-class A/B track transitions (crossfade/slide/wipe,
+  spring timing).
+- **AI director** (`packages/agent`) — analyze → plan → execute → review →
+  revise orchestrator with a multi-role planner (Media Analyst → Story
+  Editor → Timeline Editor → Quality Reviewer); assist mode emits
+  user-reviewed proposals, autonomous mode is gated by the orchestrator.
+  Editing SDK (inspect/canApply/setProperty/setKeyframe/apply_transition/
+  preview/commit/rollback) with per-batch transaction rollback; review
+  renders real boundary frames; bad runs restore a pre-run snapshot.
+- **Motion brain** (`packages/motion`) — brief → blueprint IR → ops:
+  doctrine skill docs + resolver, heuristic + LLM directors, artistic
+  critic, creative memory (accept/override → preference profile), headless
+  eval harness.
+- **Media intelligence** (`packages/media-analysis`) — audio peaks, frame
+  sampling, scene detection, pluggable transcript/vision providers; each
+  stage fails soft.
+- **Export** — two auto-selected paths: ffmpeg filter graph (pure footage)
+  and frame-render (compositor → mjpeg) for SceneClip/AdjustmentClip
+  timelines; chunked, cancellable, real output audio, real-ffmpeg e2e.
+- **Persistence** — IndexedDB media + autosave; session corpus export
+  (op log + snapshots + proposal events) as future training data.
+
+Not yet (see `docs/editing-roadmap.md` M2–M7): crop/masks, color v2
+(curves/LUT), keyframed audio + mixer, render cache/proxies, motion blur,
+chroma key/blend modes.
+
+### Shortcuts
+
+Space play/pause · V/B/T tools · S split · M/Shift+M marker ·
+Del (Shift=ripple) delete · Ctrl+Z / Ctrl+Shift+Z undo/redo ·
+Ctrl+C/V/D clipboard · Ctrl+L link, Ctrl+Shift+L unlink ·
+Alt+,/. slip · Ctrl+,/. slide · Shift+,/. roll · ←/→ nudge (Shift=1s)
 
 ## Dev diary
 
@@ -129,4 +174,7 @@ blueprint IR with validation, heuristic + LLM directors, a structural
 critic, creative memory (accept/override events → a preference profile),
 and an eval harness that runs the whole pipeline headlessly and scores it.
 
-New tests everywhere: 169 passing across the workspace.
+Follow-up stabilization: pnpm 12 install fix, LLM fetch timeouts, agent
+mode mapping, and export cancel wiring.
+
+New tests everywhere: 175 passing across the workspace.

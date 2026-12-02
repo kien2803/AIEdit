@@ -15,7 +15,8 @@
     "@aiedit/template": "workspace:*",
     "@aiedit/media-analysis": "workspace:*",
     "@aiedit/motion": "workspace:*",
-    "@aiedit/agent": "workspace:*"
+    "@aiedit/agent": "workspace:*",
+    "@aiedit/assets": "workspace:*"
   },
   "peerDependencies": {
     "react": ">=18",

@@ -37,6 +37,7 @@ export function Timeline(): React.ReactElement {
   const unlinkSelection = useEditor((s) => s.unlinkSelection);
   const addMarker = useEditor((s) => s.addMarker);
   const dropOnTimeline = useEditor((s) => s.dropOnTimeline);
+  const addCreativeAsset = useEditor((s) => s.addCreativeAsset);
   const peaks = useEditor((s) => s.peaks);
 
   const [drag, setDrag] = useState<Drag | null>(null);
@@ -311,11 +312,14 @@ export function Timeline(): React.ReactElement {
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
-              const assetId = e.dataTransfer.getData("aiedit/asset");
-              if (!assetId) return;
+              const at = snap(toTime(e.clientX));
               const stack = e.currentTarget.getBoundingClientRect();
               const ti = Math.floor((e.clientY - stack.top) / TRACK_H);
-              dropOnTimeline(assetId, snap(toTime(e.clientX)), ti);
+              const creativeId = e.dataTransfer.getData("aiedit/creative-asset");
+              if (creativeId) { void addCreativeAsset(creativeId, at); return; }
+              const assetId = e.dataTransfer.getData("aiedit/asset");
+              if (!assetId) return;
+              dropOnTimeline(assetId, at, ti);
             }}
           >
             {project.tracks.map((tr, ti) => (

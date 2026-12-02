@@ -1,17 +1,18 @@
 import React, { useEffect } from "react";
-import { AgentPanel, ChatPanel, ErrorBoundary, Icon, Inspector, MediaBin, Preview, ProposalsBar, SettingsDialog, Timeline, useEditor } from "@aiedit/ui";
+import { AgentPanel, AssetsPanel, ChatPanel, ErrorBoundary, Icon, Inspector, MediaBin, Preview, ProposalsBar, SettingsDialog, Timeline, useEditor } from "@aiedit/ui";
 
 function RightPanel(): React.ReactElement {
-  const [tab, setTab] = React.useState<"agent" | "inspector" | "chat">("agent");
+  const [tab, setTab] = React.useState<"agent" | "inspector" | "chat" | "assets">("agent");
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <div className="right-tabs">
         <button className={tab === "agent" ? "active" : ""} onClick={() => setTab("agent")}>Agent</button>
+        <button className={tab === "assets" ? "active" : ""} onClick={() => setTab("assets")}>Assets</button>
         <button className={tab === "inspector" ? "active" : ""} onClick={() => setTab("inspector")}>Inspector</button>
         <button className={tab === "chat" ? "active" : ""} onClick={() => setTab("chat")}>AI Chat</button>
       </div>
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        {tab === "agent" ? <AgentPanel /> : tab === "inspector" ? <Inspector /> : <ChatPanel />}
+        {tab === "agent" ? <AgentPanel /> : tab === "assets" ? <AssetsPanel /> : tab === "inspector" ? <Inspector /> : <ChatPanel />}
       </div>
     </div>
   );

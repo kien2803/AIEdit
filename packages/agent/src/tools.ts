@@ -6,6 +6,7 @@ import {
 } from "@aiedit/core";
 import { makeEffect } from "@aiedit/engine";
 import { loudnessStats, textMatchScore } from "@aiedit/media-analysis";
+import { duckUnderOps, loopFillOps, speechWindows } from "@aiedit/assets";
 import {
   ENGINE_CAPABILITIES, MOTION_SKILLS, searchKnowledge,
   getSkillDoc, listSkillDocs, resolveSkills,
@@ -627,6 +628,188 @@ export function buildToolRegistry(): Map<string, ToolDef> {
       return ok(`${recipe.elements.length} elements, ${ticks.toSeconds(recipe.durationTicks).toFixed(1)}s`, {
         elementCount: recipe.elements.length, durationSec: +ticks.toSeconds(recipe.durationTicks).toFixed(2), kinds,
       });
+    },
+  });
+
+  // ====================== CREATIVE ASSETS (ecosystem) ===================
+  const noCreative = () => fail("creative asset system not available in this host");
+
+  tools.push({
+    name: "search_assets",
+    description:
+      "Search the Creative Asset catalog (music, SFX, voice, motion presets, user imports) by semantic intent — " +
+      "tokenized match across name/type/tags/description. 'powerful impact', 'riser tension', 'whoosh transition'… " +
+      "Same registry the human Assets panel sees.",
+    permission: "read",
+    args: {
+      query: T("string", { description: "free-text intent" }),
+      category: T("string", { enum: ["voice", "music", "sfx", "motion", "transition", "graphics", "footage"] }),
+      type: T("string", { description: "sub-kind: whoosh, riser, motion-typography…" }),
+      limit: T("integer", { min: 1, max: 50 }),
+    },
+    run: async (ctx, a) => {
+      if (!ctx.creative) return noCreative();
+      const hits = ctx.creative.search({
+        ...(a["query"] ? { text: a["query"] as string } : {}),
+        ...(a["category"] ? { category: a["category"] as never } : {}),
+        ...(a["type"] ? { type: a["type"] as string } : {}),
+        limit: (a["limit"] as number | undefined) ?? 12,
+      });
+      return ok(`${hits.length} assets`, hits.map((x) => ({
+        id: x.id, name: x.name, category: x.category, type: x.type,
+        ...(x.durationTicks !== undefined ? { durationSec: +ticks.toSeconds(x.durationTicks).toFixed(2) } : {}),
+        tags: x.tags,
+        ...(x.payload.kind === "procedure" ? { procedure: x.payload.procedureId } : {}),
+      })));
+    },
+  });
+
+  tools.push({
+    name: "get_asset_info",
+    description: "Full CreativeAsset record: license, tags, duration, payload (file/procedure), params spec for presets.",
+    permission: "read",
+    args: { assetId: REQ("string") },
+    run: async (ctx, a) => {
+      if (!ctx.creative) return noCreative();
+      const x = ctx.creative.get(a["assetId"] as string);
+      return x ? ok(x.name, x) : fail(`unknown creative asset ${a["assetId"]}`);
+    },
+  });
+
+  tools.push({
+    name: "insert_asset",
+    description:
+      "Insert a creative-library asset onto the timeline: pack/user audio (music bed, SFX) or a procedure " +
+      "(motion preset → scene clip). File assets go to an audio track, procedures to a video track. " +
+      "loopToEnd extends music by looping to cover the timeline. Undoable op batch.",
+    permission: "edit",
+    args: {
+      assetId: REQ("string"),
+      at: T("integer", { min: 0, description: "timeline position in ticks; default = playhead/timeline end" }),
+      trackId: T("string"),
+      loopToEnd: T("boolean", { description: "loop-fill music to timeline end" }),
+    },
+    run: async (ctx, a, mode) => {
+      if (!ctx.creative) return noCreative();
+      const r = await ctx.creative.insert(a["assetId"] as string, {
+        ...(a["at"] !== undefined ? { at: a["at"] as TimeTicks } : {}),
+        ...(a["trackId"] ? { trackId: a["trackId"] as string } : {}),
+        ...(a["loopToEnd"] === true ? { loopToEnd: true } : {}),
+      }, mode);
+      if (!r.ok) return fail(r.error ?? "insert failed");
+      return r.proposalId
+        ? ok(`asset proposed (proposal ${r.proposalId})`, r)
+        : ok(`asset inserted → clip ${r.clipId}`, r);
+    },
+  });
+
+  tools.push({
+    name: "apply_motion_preset",
+    description:
+      "Run a Motion Library preset. Scene-targeted presets need `at` (ticks) and create an animated SceneClip " +
+      "(kinetic type, lower-third, stagger cards, parallax, confetti…). Clip-targeted presets need `clipId` " +
+      "and animate an existing clip (ken-burns, camera-push, edge-fades, vignette grade, A/B transition). " +
+      "Params are validated/clamped; get_asset_info on the preset returns its param spec.",
+    permission: "edit",
+    args: {
+      presetId: REQ("string", { description: "procedureId of a motion-* asset (or its asset id 'preset_*')" }),
+      params: T("object", { description: "param overrides (numbers/strings)" }),
+      at: T("integer", { min: 0, description: "insertion point for scene presets" }),
+      clipId: T("string", { description: "target clip for clip/clip-pair presets" }),
+    },
+    run: async (ctx, a, mode) => {
+      if (!ctx.creative) return noCreative();
+      const r = ctx.creative.runProcedure(a["presetId"] as string,
+        (a["params"] as Record<string, number | string> | undefined) ?? {}, {
+        ...(a["at"] !== undefined ? { at: a["at"] as TimeTicks } : {}),
+        ...(a["clipId"] ? { targetClipId: a["clipId"] as string } : {}),
+      }, mode);
+      if (!r.ok) return fail(r.error ?? "preset failed");
+      return r.proposalId
+        ? ok(`${r.summary ?? "preset"}: proposed (proposal ${r.proposalId})`, r)
+        : ok(`${r.summary ?? "preset"}: applied → ${(r.clipIds ?? []).join(",")}`, r);
+    },
+  });
+
+  tools.push({
+    name: "generate_voiceover",
+    description:
+      "Text-to-speech narration via the configured voice provider (BYOK): synthesizes, stores the audio as a " +
+      "voice CreativeAsset, inserts it on an audio track at `at`. Fails honestly when no provider/key configured.",
+    permission: "edit",
+    args: {
+      text: REQ("string", { description: "narration script" }),
+      voiceId: T("string", { description: "provider voice id; default = host's configured voice" }),
+      at: T("integer", { min: 0, description: "timeline position in ticks" }),
+    },
+    run: async (ctx, a, mode) => {
+      if (!ctx.creative) return noCreative();
+      const r = await ctx.creative.generateVoiceover({
+        text: a["text"] as string,
+        ...(a["voiceId"] ? { voiceId: a["voiceId"] as string } : {}),
+        ...(a["at"] !== undefined ? { at: a["at"] as TimeTicks } : {}),
+      }, mode);
+      return r.ok
+        ? ok(`voiceover → asset ${r.assetId}${r.clipId ? `, clip ${r.clipId}` : ""}${r.proposalId ? ` (proposal ${r.proposalId})` : ""}`, r)
+        : fail(r.error ?? "voiceover generation failed");
+    },
+  });
+
+  tools.push({
+    name: "loop_music",
+    description:
+      "Loop a media clip forward to `targetEnd` (music-bed → video-length sync) — appends source-segment " +
+      "copies, last copy clamped to land exactly on targetEnd. Single undoable batch.",
+    permission: "edit",
+    args: {
+      clipId: REQ("string"),
+      targetEndSec: T("number", { min: 0.5, description: "defaults to timeline end" }),
+    },
+    run: async (ctx, a, mode) => {
+      const target = a["targetEndSec"] !== undefined
+        ? ticks.fromSeconds(a["targetEndSec"] as number)
+        : timelineEnd(ctx.getProject());
+      const ops = loopFillOps(ctx.getProject(), a["clipId"] as string, target, ctx.newId);
+      if (!ops.length) return ok("already covers target — nothing to add");
+      return editOps(ctx, mode, ops, `loop to ${ticks.toSeconds(target).toFixed(1)}s`);
+    },
+  });
+
+  tools.push({
+    name: "duck_audio",
+    description:
+      "Duck a clip under narration/dialogue — splits a lower-gain middle segment with short fades at window " +
+      "edges (gain isn't keyframable; splits are the honest mechanism). Windows auto-detected from speech " +
+      "unless underClipIds given.",
+    permission: "edit",
+    args: {
+      clipId: REQ("string", { description: "clip to duck (usually the music bed)" }),
+      gain: T("number", { min: 0, max: 1, description: "gain inside speech windows, default 0.25" }),
+      fadeSec: T("number", { min: 0, max: 2, description: "fade at window edges, default 0.3s" }),
+      underClipIds: T("array", { items: T("string"), description: "explicit clip windows instead of auto speech detection" }),
+    },
+    run: async (ctx, a, mode) => {
+      const p = ctx.getProject();
+      let windows: { start: TimeTicks; end: TimeTicks }[];
+      const ids = a["underClipIds"] as string[] | undefined;
+      if (ids?.length) {
+        windows = [];
+        for (const id of ids) {
+          const loc = findClip(p, id);
+          if (!loc) return fail(`unknown clip ${id}`);
+          windows.push({ start: loc.clip.start, end: loc.clip.start + loc.clip.duration });
+        }
+      } else {
+        windows = speechWindows(p, a["clipId"] as string);
+      }
+      const r = duckUnderOps(p, {
+        clipId: a["clipId"] as string, windows,
+        duckGain: (a["gain"] as number | undefined) ?? 0.25,
+        fadeTicks: ticks.fromSeconds((a["fadeSec"] as number | undefined) ?? 0.3),
+      }, ctx.newId);
+      if ("error" in r) return fail(r.error);
+      if (!r.length) return ok("no speech overlaps — nothing to duck");
+      return editOps(ctx, mode, r, `duck under ${windows.length} speech window(s)`);
     },
   });
 

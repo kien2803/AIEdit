@@ -1,4 +1,5 @@
 import type { AssetId, Op, TimeTicks } from "@aiedit/core";
+import type { CreativeAsset } from "@aiedit/assets";
 
 // ---------------------------------------------------------------------------
 // Agent run lifecycle
@@ -154,6 +155,56 @@ export interface ToolDef {
   run(ctx: AgentContext, args: Record<string, unknown>, mode: AgentMode): Promise<ToolResult>;
 }
 
+/**
+ * Bridge to the Creative Asset Ecosystem (packages/assets registry + pack +
+ * motion presets + voice providers). Absent when the host didn't wire the
+ * asset system — tools must fail honestly in that case.
+ *
+ * Every mutation funnels through the host's op pipeline (validate → dispatch
+ * or propose), exactly like ctx.applyOps — the library just knows how to
+ * build the ops (asset.add + clip.add for files, preset compile for
+ * procedures). `asset.add` isn't in the agent op whitelist by design: only
+ * the host may mint MediaAssets from the catalog.
+ */
+export interface CreativeHost {
+  /** Search the shared catalog — the same registry the human panel queries. */
+  search(q: {
+    text?: string;
+    category?: CreativeAsset["category"] | CreativeAsset["category"][];
+    type?: string;
+    tags?: string[];
+    limit?: number;
+  }): CreativeAsset[];
+  get(assetId: string): CreativeAsset | undefined;
+  /**
+   * Insert a catalog asset onto the timeline (file media or procedure).
+   * Returns the created clip id, or the proposal id in assist mode.
+   */
+  insert(
+    assetId: string,
+    opts: { at?: TimeTicks; trackId?: string; loopToEnd?: boolean },
+    mode: AgentMode,
+  ): Promise<{ ok: boolean; clipId?: string; proposalId?: string; error?: string }>;
+  /**
+   * Execute a motion preset (payload.procedure → preset.build() → ops).
+   * Scene presets need `at`; clip presets need `targetClipId`.
+   */
+  runProcedure(
+    procedureId: string,
+    params: Record<string, number | string>,
+    opts: { at?: TimeTicks; targetClipId?: string },
+    mode: AgentMode,
+  ): { ok: boolean; clipIds?: string[]; proposalId?: string; error?: string; summary?: string };
+  /**
+   * TTS → store bytes → mint a voice CreativeAsset → insert on timeline.
+   * Fails honestly when no voice provider/key is configured.
+   */
+  generateVoiceover(
+    req: { text: string; voiceId?: string; at?: TimeTicks },
+    mode: AgentMode,
+  ): Promise<{ ok: boolean; assetId?: string; clipId?: string; proposalId?: string; error?: string }>;
+}
+
 /** Everything a tool may touch — supplied by the host (ui store). */
 export interface AgentContext {
   getProject(): import("@aiedit/core").Project;
@@ -171,5 +222,7 @@ export interface AgentContext {
   describeFrames?(frames: { at: TimeTicks; luma: number; dataUrl: string }[], opts?: { prompt?: string }): Promise<{ summary: string; frameDescriptions: string[] }>;
   /** Render the ACTUAL mixed output audio for [start,end) and measure it — not source analysis. Null when unavailable (headless, no decodable media). */
   renderAudio?(start: TimeTicks, end: TimeTicks): Promise<{ peak: number; rms: number } | null>;
+  /** Creative Asset Ecosystem bridge — asset library + motion presets + TTS. */
+  creative?: CreativeHost;
   newId(prefix: string): string;
 }

@@ -1,11 +1,11 @@
 import { create } from "zustand";
 import type { AnalysisTrack, AssetId, ClipId, MediaAsset, Op, Project, TimeTicks } from "@aiedit/core";
 import {
-  createProject, createTrack, deserializeProject, Dispatcher,
+  applyOps as coreApplyOps, createProject, createTrack, deserializeProject, Dispatcher,
   exportSessionLog, makeAudioClip, makeVideoClip, makeTextClip,
   findClip, makeScene, makeSceneClip, makeShapeElement, makeSceneTextElement,
   makeAdjustmentClip, newId, resolvePlacement, rippleDeleteOps, sec, serializeProject,
-  timelineEnd, ticks, validateOps,
+  timelineEnd, ticks, validateOps, AI_ALLOWED_OPS,
   expandLinked, rollEditOps, slideEditOps, slipEditOps,
 } from "@aiedit/core";
 import { PreviewPlayer } from "@aiedit/engine";
@@ -26,6 +26,11 @@ import {
   type AgentContext, type AgentMode, type AgentRun, type ModelClient,
 } from "@aiedit/agent";
 import { CreativeMemory, type PreferenceProfile } from "@aiedit/motion";
+import {
+  duckUnderOps, findPreset, getVoiceProvider, idbKey, insertOpsFor, listVoiceProviders,
+  loadRegistry, loopFillOps, mediaAssetIdFor, paramValues, persistRegistry, speechWindows,
+  type AssetQuery, type AssetRegistry, type CreativeAsset, type VoiceInfo,
+} from "@aiedit/assets";
 
 export type Tool = "select" | "blade";
 
@@ -65,6 +70,41 @@ interface EditorState {
   /** LLM settings (localStorage). Empty apiKey = rule-based parser. */
   llm: { baseURL: string; model: string; apiKey: string };
   setLLM(v: { baseURL: string; model: string; apiKey: string }): void;
+
+  /** Creative asset ecosystem — unified catalog snapshot + mirrors. */
+  creativeAssets: CreativeAsset[];
+  assetFavorites: string[];
+  assetRecents: string[];
+  /** Library assets whose backing blob is unavailable locally. */
+  missingCreative: string[];
+  /** Catalog query — same entry point the agent tools will use. */
+  queryAssets(q: AssetQuery): CreativeAsset[];
+  getCreativeAsset(id: string): CreativeAsset | undefined;
+  toggleAssetFavorite(id: string): void;
+  /** Resolve a file payload/preview url — "idb:<key>" → object URL, else passthrough. */
+  assetUrlFor(asset: CreativeAsset): Promise<string | null>;
+  /** Insert a library asset at `at` (default: playhead); procedures run their recipe. */
+  addCreativeAsset(assetId: string, at?: TimeTicks, opts?: { loopToEnd?: boolean; params?: Record<string, number | string>; targetClipId?: string }): Promise<void>;
+  /** Import user-owned files into the library (blob → media store, metadata → library). */
+  importCreativeFiles(files: FileList | File[]): Promise<void>;
+  /** Execute a Motion Library preset — scene presets at playhead/`at`, clip presets on targetClipId. */
+  runPreset(procedureId: string, params?: Record<string, number | string>, opts?: { at?: TimeTicks; targetClipId?: string }): boolean;
+  /** Duck an audio clip under all speech on the timeline (split + gain + fades). */
+  duckAudioClip(clipId: ClipId, gain?: number): boolean;
+  /** Loop a media clip forward to the timeline end (music-bed sync). */
+  loopClipToEnd(clipId: ClipId): void;
+
+  /** Voice library — TTS provider settings (BYOK, localStorage) + synthesis. */
+  voice: { provider: string; apiKey: string; baseURL: string; voiceId: string };
+  setVoice(v: { provider: string; apiKey: string; baseURL: string; voiceId: string }): void;
+  voiceBusy: boolean;
+  /** Provider list (id/name/disclosure) — adapter registry, never hardcoded. */
+  voiceProviders(): { id: string; name: string; disclosure: string; requiresKey: boolean }[];
+  /** Voices available on the configured provider (empty when unconfigured/failed). */
+  listProviderVoices(): Promise<VoiceInfo[]>;
+  testVoiceProvider(): Promise<{ ok: boolean; detail: string }>;
+  /** Synthesize → store → register a voice asset → insert at `at` when given. */
+  generateVoiceover(text: string, at?: TimeTicks, asProposal?: boolean): Promise<{ ok: boolean; assetId?: string; clipId?: string; proposalId?: string; error?: string }>;
 
   setPlayer(p: PreviewPlayer | null): void;
   dispatch(ops: Op[], label: string): void;
@@ -166,6 +206,77 @@ const creativeMemory = (() => {
 })();
 function persistMemory(): void {
   try { localStorage.setItem(MEMORY_KEY, creativeMemory.serialize()); } catch { /* */ }
+}
+
+/** Creative asset library — the shared catalog (builtin pack + user imports + provider refs). */
+const assetKv = {
+  get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* quota */ } },
+};
+const creativeRegistry: AssetRegistry = loadRegistry(assetKv);
+function persistAssets(): void { persistRegistry(creativeRegistry, assetKv); }
+/** object URLs minted for idb-backed library assets, keyed by media-store key. */
+const assetUrlCache = new Map<string, string>();
+
+const VOICE_KEY = "aiedit.voice.v1";
+type VoiceSettings = { provider: string; apiKey: string; baseURL: string; voiceId: string };
+const VOICE_DEFAULTS: VoiceSettings = { provider: "elevenlabs", apiKey: "", baseURL: "", voiceId: "" };
+function loadVoice(): VoiceSettings {
+  try { return { ...VOICE_DEFAULTS, ...(JSON.parse(localStorage.getItem(VOICE_KEY) ?? "{}") as Partial<VoiceSettings>) }; }
+  catch { return { ...VOICE_DEFAULTS }; }
+}
+
+/** Whitelist for catalog materialization — agent ops + asset minting. */
+const CATALOG_OPS: ReadonlySet<string> = new Set([...AI_ALLOWED_OPS, "asset.add", "asset.remove"]);
+
+/**
+ * Compile a catalog asset into an op batch — file assets via insertOpsFor
+ * (+ optional loop-fill), procedures via MotionPreset.build(). Shared by the
+ * panel, drag&drop and the agent's creative host. `builtin:*` procedures are
+ * legacy UI demo scenes and don't compile here.
+ */
+function compileAssetOps(
+  project: Project,
+  asset: CreativeAsset,
+  opts: {
+    at?: TimeTicks; trackId?: string; loopToEnd?: boolean; resolvedUrl?: string;
+    params?: Record<string, number | string>; targetClipId?: string;
+  },
+): { ops: Op[]; clipIds: string[]; summary: string } | { error: string } {
+  if (asset.payload.kind === "procedure") {
+    const preset = findPreset(asset.payload.procedureId);
+    if (!preset) return { error: `unknown procedure "${asset.payload.procedureId}"` };
+    const params = paramValues(preset, { ...(asset.payload.params ?? {}), ...(opts.params ?? {}) });
+    const r = preset.build({
+      project, newId, params,
+      at: opts.at ?? 0 as TimeTicks,
+      ...(opts.targetClipId ? { targetClipId: opts.targetClipId } : {}),
+    });
+    if ("error" in r) return { error: r.error };
+    return { ops: r.ops, clipIds: r.clipIds, summary: r.summary };
+  }
+  const r = insertOpsFor(project, asset, {
+    ...(opts.at !== undefined ? { at: opts.at } : {}),
+    ...(opts.trackId ? { trackId: opts.trackId } : {}),
+    ...(opts.resolvedUrl ? { resolvedUrl: opts.resolvedUrl } : {}),
+  });
+  if (!r.ok) return { error: r.error };
+  let ops = r.ops;
+  if (opts.loopToEnd) {
+    const sim = coreApplyOps(project, ops).next;
+    const end = timelineEnd(sim);
+    ops = [...ops, ...loopFillOps(sim, r.clipId, end, newId)];
+  }
+  return { ops, clipIds: [r.clipId], summary: asset.name };
+}
+
+function refreshAssets(set: (p: Partial<EditorState>) => void): void {
+  set({
+    creativeAssets: creativeRegistry.list(),
+    assetFavorites: creativeRegistry.favoriteIds(),
+    assetRecents: creativeRegistry.recentIds(),
+    missingCreative: creativeRegistry.missingIds(),
+  });
 }
 
 /** Live orchestrator — one run at a time (single writer on the timeline). */
@@ -285,6 +396,73 @@ export const useEditor = create<EditorState>((set, get) => {
       const p = get().player;
       return p ? p.sampleFrame(t) : Promise.resolve(null);
     },
+    creative: {
+      search: (q) => creativeRegistry.query({
+        ...(q.text ? { text: q.text } : {}),
+        ...(q.category ? { category: q.category } : {}),
+        ...(q.type ? { type: q.type } : {}),
+        ...(q.tags ? { tags: q.tags } : {}),
+        ...(q.limit !== undefined ? { limit: q.limit } : {}),
+      }),
+      get: (id) => creativeRegistry.get(id),
+      insert: async (assetId, opts, mode) => {
+        const asset = creativeRegistry.get(assetId);
+        if (!asset) return { ok: false, error: `unknown asset ${assetId}` };
+        if (asset.payload.kind === "procedure" && asset.payload.procedureId.startsWith("builtin:")) {
+          return { ok: false, error: `"${asset.name}" is a UI demo scene — use apply_motion_preset with a motion-* asset instead` };
+        }
+        const resolvedUrl = asset.payload.kind === "file" ? await get().assetUrlFor(asset) : null;
+        if (asset.payload.kind === "file" && !resolvedUrl) {
+          creativeRegistry.markMissing(assetId);
+          return { ok: false, error: `asset media missing locally: ${asset.name}` };
+        }
+        const r = compileAssetOps(get().project, asset, {
+          at: opts.at ?? get().playhead,
+          ...(opts.trackId ? { trackId: opts.trackId } : {}),
+          ...(opts.loopToEnd ? { loopToEnd: true } : {}),
+          ...(resolvedUrl ? { resolvedUrl } : {}),
+        });
+        if ("error" in r) return { ok: false, error: r.error };
+        const check = validateOps(get().project, r.ops, { allowedTypes: CATALOG_OPS });
+        if (!check.ok) return { ok: false, error: check.issues[0]?.message ?? "validation failed" };
+        if (mode === "assist") {
+          return { ok: true, proposalId: get().proposeOps(r.ops, `Agent asset: ${r.summary}`, `insert ${asset.name}`) };
+        }
+        get().dispatch(r.ops, `insert ${asset.name}`);
+        creativeRegistry.touchRecent(assetId);
+        persistAssets();
+        refreshAssets(set);
+        return { ok: true, ...(r.clipIds[0] !== undefined ? { clipId: r.clipIds[0] } : {}) };
+      },
+      runProcedure: (procedureId, params, opts, mode) => {
+        const preset = findPreset(procedureId) ?? findPreset(procedureId.replace(/^preset_/, ""));
+        if (!preset) return { ok: false, error: `unknown preset "${procedureId}"` };
+        const r = compileAssetOps(get().project, {
+          id: `preset_${preset.id}`, name: preset.name,
+          category: "motion", type: `motion-${preset.family}`, tags: [],
+          source: { type: "builtin" },
+          payload: { kind: "procedure", procedureId: preset.id }, metadata: {},
+        } as CreativeAsset, {
+          at: opts.at ?? get().playhead, params,
+          ...(opts.targetClipId ? { targetClipId: opts.targetClipId } : {}),
+        });
+        if ("error" in r) return { ok: false, error: r.error };
+        const check = validateOps(get().project, r.ops);
+        if (!check.ok) return { ok: false, error: check.issues[0]?.message ?? "validation failed" };
+        if (mode === "assist") {
+          return { ok: true, clipIds: r.clipIds, summary: r.summary, proposalId: get().proposeOps(r.ops, `Agent preset: ${r.summary}`, preset.id) };
+        }
+        get().dispatch(r.ops, `preset ${preset.name}`);
+        set({ selection: r.clipIds });
+        return { ok: true, clipIds: r.clipIds, summary: r.summary };
+      },
+      generateVoiceover: async (req, mode) => {
+        const r = await get().generateVoiceover(req.text, req.at ?? get().playhead, mode === "assist");
+        return r.ok
+          ? { ok: true, ...(r.assetId ? { assetId: r.assetId } : {}), ...(r.clipId ? { clipId: r.clipId } : {}), ...(r.proposalId ? { proposalId: r.proposalId } : {}) }
+          : { ok: false, error: r.error ?? "voiceover failed" };
+      },
+    },
     newId,
   });
 
@@ -314,6 +492,226 @@ export const useEditor = create<EditorState>((set, get) => {
     setLLM: (v) => {
       set({ llm: v });
       try { localStorage.setItem("aiedit.llm.v1", JSON.stringify(v)); } catch { /* */ }
+    },
+
+    creativeAssets: creativeRegistry.list(),
+    assetFavorites: creativeRegistry.favoriteIds(),
+    assetRecents: creativeRegistry.recentIds(),
+    missingCreative: creativeRegistry.missingIds(),
+    queryAssets: (q) => creativeRegistry.query(q),
+    getCreativeAsset: (id) => creativeRegistry.get(id),
+    toggleAssetFavorite: (id) => {
+      creativeRegistry.toggleFavorite(id);
+      persistAssets();
+      refreshAssets(set);
+    },
+    assetUrlFor: async (asset) => {
+      if (asset.payload.kind !== "file") return null;
+      const key = idbKey(asset.payload.url);
+      if (!key) return asset.payload.url;
+      const cached = assetUrlCache.get(key);
+      if (cached) return cached;
+      const blob = await getMedia(key);
+      if (!blob) return null;
+      const url = trackUrl(URL.createObjectURL(blob));
+      assetUrlCache.set(key, url);
+      return url;
+    },
+    addCreativeAsset: async (assetId, at, opts) => {
+      const s = get();
+      const asset = creativeRegistry.get(assetId);
+      if (!asset) return;
+      if (asset.payload.kind === "procedure") {
+        const proc = asset.payload.procedureId;
+        if (proc === "builtin:logo-intro") s.addIntroScene();
+        else if (proc === "builtin:motion-graphic") s.addMotionGraphicScene();
+        else if (proc === "builtin:app-promo") s.addPromoVideo();
+        else if (!s.runPreset(proc, opts?.params, { at: at ?? s.playhead, ...(opts?.targetClipId ? { targetClipId: opts.targetClipId } : {}) })) {
+          // runPreset already alerts on failure
+        }
+      } else {
+        const resolvedUrl = await get().assetUrlFor(asset);
+        if (!resolvedUrl) {
+          creativeRegistry.markMissing(assetId);
+          refreshAssets(set);
+          return;
+        }
+        const r = compileAssetOps(s.project, asset, {
+          at: at ?? s.playhead, resolvedUrl,
+          ...(opts?.loopToEnd ? { loopToEnd: true } : {}),
+        });
+        if ("error" in r) { alert(`Cannot add "${asset.name}": ${r.error}`); return; }
+        s.dispatch(r.ops, `add asset "${asset.name}"`);
+        set({ selection: r.clipIds });
+      }
+      creativeRegistry.touchRecent(assetId);
+      persistAssets();
+      refreshAssets(set);
+    },
+
+    runPreset: (procedureId, params, opts) => {
+      const preset = findPreset(procedureId);
+      if (!preset) { alert(`Unknown preset "${procedureId}"`); return false; }
+      const r = compileAssetOps(get().project, {
+        id: `preset_${preset.id}`, name: preset.name,
+        category: "motion", type: `motion-${preset.family}`, tags: [],
+        source: { type: "builtin" },
+        payload: { kind: "procedure", procedureId: preset.id }, metadata: {},
+      } as CreativeAsset, {
+        at: opts?.at ?? get().playhead,
+        ...(params ? { params } : {}),
+        ...(opts?.targetClipId ? { targetClipId: opts.targetClipId } : {}),
+      });
+      if ("error" in r) { alert(`"${preset.name}": ${r.error}`); return false; }
+      get().dispatch(r.ops, `preset ${preset.name}`);
+      set({ selection: r.clipIds });
+      return true;
+    },
+
+    duckAudioClip: (clipId, gain = 0.25) => {
+      const p = get().project;
+      const r = duckUnderOps(p, {
+        clipId, windows: speechWindows(p, clipId), duckGain: gain,
+        fadeTicks: ticks.fromSeconds(0.3),
+      }, newId);
+      if ("error" in r) { alert(`Duck: ${r.error}`); return false; }
+      if (!r.length) { alert("No speech overlaps this clip — nothing to duck."); return false; }
+      get().dispatch(r, "duck under speech");
+      return true;
+    },
+
+    loopClipToEnd: (clipId) => {
+      const p = get().project;
+      const ops = loopFillOps(p, clipId, timelineEnd(p), newId);
+      if (!ops.length) { alert("Clip already covers the timeline end."); return; }
+      get().dispatch(ops, "loop to timeline end");
+    },
+
+    voice: loadVoice(),
+    voiceBusy: false,
+    setVoice: (v) => {
+      set({ voice: v });
+      try { localStorage.setItem(VOICE_KEY, JSON.stringify(v)); } catch { /* */ }
+    },
+    voiceProviders: () => listVoiceProviders().map((p) => ({
+      id: p.id, name: p.name, disclosure: p.disclosure, requiresKey: p.requiresKey,
+    })),
+    listProviderVoices: async () => {
+      const v = get().voice;
+      const provider = getVoiceProvider(v.provider);
+      if (!provider?.listVoices) return [];
+      return provider.listVoices({ apiKey: v.apiKey, ...(v.baseURL ? { baseURL: v.baseURL } : {}) }).catch(() => []);
+    },
+    testVoiceProvider: async () => {
+      const v = get().voice;
+      const provider = getVoiceProvider(v.provider);
+      if (!provider) return { ok: false, detail: `unknown provider "${v.provider}"` };
+      if (!provider.testConnection) return { ok: true, detail: `${provider.name}: no test endpoint` };
+      return provider.testConnection({ apiKey: v.apiKey, ...(v.baseURL ? { baseURL: v.baseURL } : {}) });
+    },
+    generateVoiceover: async (text, at, asProposal) => {
+      const v = get().voice;
+      const provider = getVoiceProvider(v.provider);
+      if (!provider) return { ok: false, error: `unknown voice provider "${v.provider}"` };
+      if (provider.requiresKey && !v.apiKey.trim()) {
+        return { ok: false, error: `${provider.name}: API key required — set it in the Voice tab` };
+      }
+      const voiceId = v.voiceId.trim();
+      if (!voiceId) return { ok: false, error: "choose a voice id first (Voice tab)" };
+      set({ voiceBusy: true });
+      try {
+        const res = await provider.synthesize(
+          { apiKey: v.apiKey, ...(v.baseURL ? { baseURL: v.baseURL } : {}) },
+          { text, voiceId },
+        );
+        const blob = new Blob([res.bytes as BlobPart], { type: res.mime });
+        const id = newId("voice");
+        const storeKey = `voice_${id}`;
+        await putMedia(storeKey, blob).catch(() => {});
+        const url = trackUrl(URL.createObjectURL(blob));
+        assetUrlCache.set(storeKey, url);
+        const meta = await probeMedia(url, new File([blob], `${id}.mp3`, { type: res.mime })).catch(() => null);
+        creativeRegistry.register({
+          id,
+          name: `VO: ${text.trim().slice(0, 42)}`,
+          category: "voice",
+          type: `tts-${provider.id}`,
+          description: text.trim().slice(0, 200),
+          tags: ["tts", provider.id, "voiceover", "narration"],
+          source: { type: "provider", provider: provider.id },
+          license: {
+            name: `${provider.name} synthesized audio`,
+            attributionRequired: false, commercialUseAllowed: true, redistributionAllowed: true,
+          },
+          preview: `idb:${storeKey}`,
+          ...(meta?.durationTicks !== undefined ? { durationTicks: meta.durationTicks } : {}),
+          payload: { kind: "file", url: `idb:${storeKey}`, mediaKind: "audio" },
+          metadata: { text, voiceId, provider: provider.id },
+        });
+        persistAssets();
+        refreshAssets(set);
+        if (at === undefined) return { ok: true, assetId: id };
+        // insert through the shared compile path (validate → dispatch/propose)
+        const asset = creativeRegistry.get(id)!;
+        const r = compileAssetOps(get().project, asset, { at, resolvedUrl: url });
+        if ("error" in r) return { ok: false, assetId: id, error: r.error };
+        if (asProposal) {
+          return { ok: true, assetId: id, proposalId: get().proposeOps(r.ops, `Voiceover: ${text.slice(0, 60)}`, "insert voiceover") };
+        }
+        get().dispatch(r.ops, `voiceover "${text.slice(0, 30)}"`);
+        set({ selection: r.clipIds });
+        return { ok: true, assetId: id, ...(r.clipIds[0] !== undefined ? { clipId: r.clipIds[0] } : {}) };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      } finally {
+        set({ voiceBusy: false });
+      }
+    },
+    importCreativeFiles: async (files) => {
+      for (const file of Array.from(files)) {
+        const url = trackUrl(URL.createObjectURL(file));
+        const meta = await probeMedia(url, file).catch((e: unknown) => {
+          alert(`Cannot import "${file.name}": ${e instanceof Error ? e.message : String(e)}`);
+          return null;
+        });
+        if (!meta) continue;
+        const id = newId("uasset");
+        const storeKey = mediaAssetIdFor(id);
+        await putMedia(storeKey, file).catch(() => {});
+        const assetUrl = `idb:${storeKey}`;
+        assetUrlCache.set(storeKey, url); // reuse the live object URL this session
+        const peaks = meta.kind === "audio" || meta.hasAudio
+          ? await computePeaks(url).catch(() => null)
+          : null;
+        const category: CreativeAsset["category"] =
+          meta.kind === "audio" ? "sfx" : meta.kind === "video" ? "footage" : "graphics";
+        creativeRegistry.register({
+          id,
+          name: file.name.replace(/\.[^.]+$/, ""),
+          category,
+          type: `user-${meta.kind}`,
+          tags: [meta.kind, "imported"],
+          source: { type: "user" },
+          license: {
+            name: "User-provided media",
+            attributionRequired: false,
+            commercialUseAllowed: true,
+            redistributionAllowed: false,
+          },
+          preview: assetUrl,
+          ...(meta.durationTicks !== undefined ? { durationTicks: meta.durationTicks } : {}),
+          payload: { kind: "file", url: assetUrl, mediaKind: meta.kind },
+          metadata: {
+            fileName: file.name,
+            fileType: file.type,
+            ...(meta.width !== undefined ? { width: meta.width } : {}),
+            ...(meta.height !== undefined ? { height: meta.height } : {}),
+            ...(peaks ? { peaks } : {}),
+          },
+        });
+      }
+      persistAssets();
+      refreshAssets(set);
     },
 
     setPlayer: (player) => set({ player }),
@@ -1327,6 +1725,15 @@ export const useEditor = create<EditorState>((set, get) => {
         const missing = await hydrateMedia(p, set);
         swapProject(p, missing);
       } catch { /* corrupt autosave — start empty */ }
+      // flag library assets whose bytes aren't in local storage (imported elsewhere)
+      void (async () => {
+        for (const a of creativeRegistry.bySourceType("user")) {
+          if (a.payload.kind !== "file") continue;
+          const key = idbKey(a.payload.url);
+          if (key && !(await getMedia(key))) creativeRegistry.markMissing(a.id);
+        }
+        refreshAssets(set);
+      })();
     },
 
     exportSession: () => {
