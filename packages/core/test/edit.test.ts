@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  applyOps, clipEnd, createProject, createTrack, expandLinked, findClip,
+  applyOps, clipEnd, createProject, createTrack, expandLinked, findClip, freezeClipOps,
   makeAudioClip, makeVideoClip, rippleInsertOps, rollEditOps, sec, slideEditOps, slipEditOps,
   type MediaAsset, type Project,
 } from "../src/index.js";
@@ -94,6 +94,99 @@ describe("precision edit helpers", () => {
     expect(media("ins", next).start).toBe(sec(5));
     expect(media("b", next).start).toBe(sec(7));
     expect(media("c", next).start).toBe(sec(12));
+  });
+});
+
+describe("freeze frame (M2)", () => {
+  const oneClip = (p: Project, trackId: string) =>
+    applyOps(p, [
+      { type: "clip.add", trackId, clip: makeVideoClip({ id: "v", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(10) }) },
+    ]).next;
+
+  it("splits, holds the source frame for `hold`, then the tail resumes", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    const ops = freezeClipOps(base, "v", sec(4), sec(3));
+    const { next, inverse } = applyOps(base, ops);
+    const clips = next.tracks[0]!.clips;
+    expect(clips.map((c) => c.start)).toEqual([0, sec(4), sec(7)]);
+    const held = clips[1]!;
+    expect(held.kind === "video" && "static" in held.timeRemap! && held.timeRemap.static).toBe(sec(4));
+    expect(held.duration).toBe(sec(3));
+    const tail = clips[2]!;
+    expect(tail.kind === "video" && tail.sourceIn).toBe(sec(4)); // resumes from the frozen frame
+    expect("timeRemap" in tail && tail.timeRemap).toBeFalsy();
+    // inverse restores the single original clip
+    const back = applyOps(next, inverse).next;
+    expect(back.tracks[0]!.clips).toHaveLength(1);
+    expect(back.tracks[0]!.clips[0]!.id).toBe("v");
+    expect(back.tracks[0]!.clips[0]!.duration).toBe(sec(10));
+  });
+
+  it("freezes to clip end when the remaining tail is shorter than `hold`", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    const { next } = applyOps(base, freezeClipOps(base, "v", sec(9), sec(3)));
+    const clips = next.tracks[0]!.clips;
+    expect(clips).toHaveLength(2);
+    const held = clips[1]!;
+    expect(held.duration).toBe(sec(1));
+    expect(held.kind === "video" && "static" in held.timeRemap! && held.timeRemap.static).toBe(sec(9));
+  });
+
+  it("rejects non-video clips and out-of-range times", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    expect(freezeClipOps(base, "v", 0)).toEqual([]);
+    expect(freezeClipOps(base, "v", sec(10))).toEqual([]);
+    expect(freezeClipOps(base, "missing", sec(4))).toEqual([]);
+  });
+});
+
+describe("crop / flip / timeRemap via clip.set (M2)", () => {
+  const oneClip = (p: Project, trackId: string) =>
+    applyOps(p, [
+      { type: "clip.add", trackId, clip: makeVideoClip({ id: "v", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(10) }) },
+    ]).next;
+
+  it("applies crop + flips; inverse restores", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    const { next, inverse } = applyOps(base, [
+      { type: "clip.set", clipId: "v", patch: { crop: { left: 0.1, top: 0, right: 0.2, bottom: 0 }, flipH: true, flipV: true } },
+    ]);
+    const c = media("v", next);
+    expect(c.crop).toEqual({ left: 0.1, top: 0, right: 0.2, bottom: 0 });
+    expect(c.flipH).toBe(true);
+    expect(c.flipV).toBe(true);
+    const back = applyOps(next, inverse).next;
+    expect(media("v", back).crop).toBeUndefined();
+    expect(media("v", back).flipH).toBeUndefined();
+  });
+
+  it("rejects degenerate crops and crop on non-video clips", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    expect(() => applyOps(base, [
+      { type: "clip.set", clipId: "v", patch: { crop: { left: 0.6, top: 0, right: 0.5, bottom: 0 } } },
+    ])).toThrow(/crop/);
+    expect(() => applyOps(base, [
+      { type: "clip.set", clipId: "v", patch: { crop: { left: -0.1, top: 0, right: 0, bottom: 0 } } },
+    ])).toThrow(/crop/);
+  });
+
+  it("timeRemap sets and clears via patch", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    const { next } = applyOps(base, [
+      { type: "clip.set", clipId: "v", patch: { timeRemap: { static: sec(3) } } },
+    ]);
+    const c = media("v", next);
+    expect("static" in c.timeRemap! && c.timeRemap.static).toBe(sec(3));
+    const { next: cleared } = applyOps(next, [
+      { type: "clip.set", clipId: "v", patch: { timeRemap: null } },
+    ]);
+    expect(media("v", cleared).timeRemap).toBeUndefined();
   });
 });
 

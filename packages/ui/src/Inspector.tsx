@@ -1,6 +1,6 @@
 import React from "react";
-import type { Clip, SceneClip, SceneElement, TrackTransition, Transform } from "@aiedit/core";
-import { findClip, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
+import type { Clip, CropRect, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
+import { clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
 import { useEditor } from "./store.js";
@@ -90,8 +90,11 @@ function ClipInspector({ clip }: { clip: Clip }) {
             onChange={(v) => dispatch([{ type: "clip.set", clipId: clip.id, patch: { fadeIn: ticks.fromSeconds(v) } }], "fade in")} />
           <Slider label="Fade out" value={ticks.toSeconds(clip.fadeOut ?? 0)} max={5} step={0.1}
             onChange={(v) => dispatch([{ type: "clip.set", clipId: clip.id, patch: { fadeOut: ticks.fromSeconds(v) } }], "fade out")} />
+          {clip.kind === "video" && <FreezeRow clip={clip} />}
         </div>
       )}
+
+      {clip.kind === "video" && <CropFlipSection clip={clip} />}
 
       <TransformSection clip={clip} tr={tr} setTransform={setTransform} />
 
@@ -164,6 +167,56 @@ function ClipInspector({ clip }: { clip: Clip }) {
   );
 }
 
+
+/** Hold the current frame — splits at the playhead and timeRemaps a still. */
+function FreezeRow({ clip }: { clip: VideoClip }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const playhead = useEditor((s) => s.playhead);
+  const inside = playhead > clip.start && playhead < clipEnd(clip);
+  return (
+    <div className="in-num">
+      <span>Freeze</span>
+      <button
+        disabled={!inside}
+        title={inside ? "Hold this frame for 3s, then resume" : "Move the playhead inside the clip"}
+        onClick={() => {
+          const ops = freezeClipOps(useEditor.getState().project, clip.id, playhead);
+          if (ops.length) dispatch(ops, "freeze frame");
+        }}
+      >Freeze at playhead</button>
+    </div>
+  );
+}
+
+/** Source crop (edge fractions) + mirror flips — M2 frame surface. */
+function CropFlipSection({ clip }: { clip: VideoClip }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const cr = clip.crop;
+  const setEdge = (edge: keyof CropRect, v: number) => {
+    const next: CropRect = {
+      left: cr?.left ?? 0, top: cr?.top ?? 0, right: cr?.right ?? 0, bottom: cr?.bottom ?? 0,
+      [edge]: v,
+    };
+    const empty = next.left === 0 && next.top === 0 && next.right === 0 && next.bottom === 0;
+    dispatch([{ type: "clip.set", clipId: clip.id, patch: { crop: empty ? null : next } }], "crop");
+  };
+  return (
+    <div className="in-sec">
+      <h4>Crop</h4>
+      <Slider label="Left" value={cr?.left ?? 0} max={0.45} onChange={(v) => setEdge("left", v)} />
+      <Slider label="Top" value={cr?.top ?? 0} max={0.45} onChange={(v) => setEdge("top", v)} />
+      <Slider label="Right" value={cr?.right ?? 0} max={0.45} onChange={(v) => setEdge("right", v)} />
+      <Slider label="Bottom" value={cr?.bottom ?? 0} max={0.45} onChange={(v) => setEdge("bottom", v)} />
+      <div className="in-num">
+        <span>Flip</span>
+        <button className={clip.flipH ? "active" : ""} title="Mirror horizontally"
+          onClick={() => dispatch([{ type: "clip.set", clipId: clip.id, patch: { flipH: !clip.flipH } }], "flip h")}>⇋ H</button>
+        <button className={clip.flipV ? "active" : ""} title="Mirror vertically"
+          onClick={() => dispatch([{ type: "clip.set", clipId: clip.id, patch: { flipV: !clip.flipV } }], "flip v")}>⇅ V</button>
+      </div>
+    </div>
+  );
+}
 
 function TransformSection({ clip, tr, setTransform }: {
   clip: Clip; tr: Transform; setTransform: (p: Partial<Transform>) => void;

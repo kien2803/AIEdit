@@ -92,6 +92,10 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
     P({ id: "fadeIn", type: "ticks", label: "Fade in", default: 0, min: 0, keyframable: false, rules: ["nonNegative"], unit: "ticks" }),
     P({ id: "fadeOut", type: "ticks", label: "Fade out", default: 0, min: 0, keyframable: false, rules: ["nonNegative"], unit: "ticks" }),
     P({ id: "fit", type: "enum", label: "Fit", default: "contain", options: ["contain", "cover"], keyframable: false }),
+    P({ id: "flipH", type: "boolean", label: "Flip H", default: false, keyframable: false }),
+    P({ id: "flipV", type: "boolean", label: "Flip V", default: false, keyframable: false }),
+    P({ id: "crop", type: "object", label: "Crop", default: null, keyframable: false, description: "{left,top,right,bottom} edge fractions (video only)" }),
+    P({ id: "timeRemap", type: "object", label: "Time remap", default: null, keyframable: false, description: "Keyframed<sourceTicks>; static value = freeze frame" }),
   ],
 
   /* Element active window inside a scene (scene-local ticks). */

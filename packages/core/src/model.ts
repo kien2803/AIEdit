@@ -133,11 +133,22 @@ interface ClipBase {
   linkId?: string;
   /** Edge transitions (fade to content below / dip to black). A/B crossfade needs overlap. */
   transitions?: { in?: TransitionSpec; out?: TransitionSpec };
+  /** Mirror horizontally/vertically in clip-local space (folds into the draw transform). */
+  flipH?: boolean;
+  flipV?: boolean;
 }
 
 export interface TransitionSpec {
   type: "fade" | "dip-black";
   duration: TimeTicks;
+}
+
+/** Fractions of each source edge removed by cropping (0..<1 each; pairs must sum < 1). */
+export interface CropRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 }
 
 export interface VideoClip extends ClipBase {
@@ -156,6 +167,8 @@ export interface VideoClip extends ClipBase {
   /** Audio fade durations at clip edges (CapCut-style). */
   fadeIn?: TimeTicks;
   fadeOut?: TimeTicks;
+  /** Source-frame crop, as edge fractions. Fit/scale apply to the cropped size. */
+  crop?: CropRect;
 }
 
 export interface AudioClip extends ClipBase {

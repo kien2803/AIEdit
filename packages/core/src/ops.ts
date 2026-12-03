@@ -1,6 +1,6 @@
 import { produce, type Draft } from "immer";
 import type {
-  AdjustmentClip, AudioClip, Clip, ClipId, EffectInstance, EaseSpec, Keyframed, Marker, MediaAsset,
+  AdjustmentClip, AudioClip, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, Marker, MediaAsset,
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
   TextStyle, Track, TrackId, TrackTransition, Transform, VideoClip,
 } from "./model.js";
@@ -97,6 +97,13 @@ export interface ClipPatch {
   /** Scene-local freeze time; null clears the freeze. */
   freezeAt?: TimeTicks | null;
   params?: SceneClip["params"];
+  /** Mirror flags on any clip kind. */
+  flipH?: boolean;
+  flipV?: boolean;
+  /** Source-frame crop on video clips; null clears. */
+  crop?: CropRect | null;
+  /** Speed ramp / freeze map on media clips; null clears. */
+  timeRemap?: Keyframed<TimeTicks> | null;
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -235,6 +242,19 @@ function assertValid(p: Project, op: Op): void {
           throw new Error("clip.set: scene speed must be > 0");
         }
         if (op.patch.freezeAt !== undefined && op.patch.freezeAt !== null && op.patch.freezeAt < 0) throw new Error("clip.set: freezeAt < 0");
+      }
+      if (op.patch.crop !== undefined && op.patch.crop !== null) {
+        if (c.kind !== "video") throw new Error("clip.set: crop only applies to video clips");
+        const cr = op.patch.crop;
+        for (const v of [cr.left, cr.top, cr.right, cr.bottom]) {
+          if (typeof v !== "number" || v < 0 || v >= 1) throw new Error("clip.set: crop edges must be in [0,1)");
+        }
+        if (cr.left + cr.right >= 1 || cr.top + cr.bottom >= 1) {
+          throw new Error("clip.set: crop would remove the whole frame");
+        }
+      }
+      if (op.patch.timeRemap !== undefined && op.patch.timeRemap !== null && !isMediaClip(c)) {
+        throw new Error("clip.set: timeRemap only applies to media clips");
       }
       break;
     }
@@ -454,11 +474,23 @@ function applyOne(d: Draft<Project>, op: Op): void {
       if (p.enabled !== undefined) c.enabled = p.enabled;
       if (p.transform !== undefined) c.transform = p.transform as Draft<Clip["transform"]>;
       if (p.transitions !== undefined) c.transitions = p.transitions;
+      if (p.flipH !== undefined) c.flipH = p.flipH;
+      if (p.flipV !== undefined) c.flipV = p.flipV;
       if (isMediaClip(c)) {
         if (p.gain !== undefined) c.gain = p.gain;
         if (p.fadeIn !== undefined) c.fadeIn = p.fadeIn;
         if (p.fadeOut !== undefined) c.fadeOut = p.fadeOut;
-        if (c.kind === "video" && p.fit !== undefined) c.fit = p.fit;
+        if (p.timeRemap !== undefined) {
+          if (p.timeRemap === null) delete c.timeRemap;
+          else c.timeRemap = p.timeRemap as Draft<Keyframed<TimeTicks>>;
+        }
+        if (c.kind === "video") {
+          if (p.fit !== undefined) c.fit = p.fit;
+          if (p.crop !== undefined) {
+            if (p.crop === null) delete c.crop;
+            else c.crop = p.crop as Draft<CropRect>;
+          }
+        }
       }
       if (c.kind === "audio" && p.pan !== undefined) c.pan = p.pan;
       if (c.kind === "text") {

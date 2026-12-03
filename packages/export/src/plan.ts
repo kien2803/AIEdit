@@ -101,13 +101,20 @@ export function buildExportPlan(
         const idx = textFile(clip.id);
         const dims = textDims[clip.id] ?? { w: W / 4, h: clip.style.fontSize * 1.6 };
         const { x, y } = overlayXY(clip, W, H, dims.w, dims.h);
+        let src = `${idx}:v`;
+        const flips = [clip.flipH ? "hflip" : "", clip.flipV ? "vflip" : ""].filter(Boolean);
+        if (flips.length) {
+          src = `tx${overlayCount}`;
+          filters.push(`[${idx}:v]${flips.join(",")}[${src}]`);
+        }
         filters.push(
-          `[${baseLabel}][${idx}:v]overlay=${x.toFixed(1)}:${y.toFixed(1)}:enable='between(t,${t0},${t1})'[${out}]`,
+          `[${baseLabel}][${src}]overlay=${x.toFixed(1)}:${y.toFixed(1)}:enable='between(t,${t0},${t1})'[${out}]`,
         );
       } else {
         const idx = assetFile(clip.assetId);
         const chain = videoChain(project, clip, idx);
-        const { x, y } = overlayXY(clip, W, H, clipSrcW(project, clip), clipSrcH(project, clip));
+        const dims = clipSrcDims(project, clip);
+        const { x, y } = overlayXY(clip, W, H, dims.w, dims.h);
         filters.push(chain);
         filters.push(
           `[${baseLabel}][c${idx}v${clipSuffix(clip.id)}]overlay=${x.toFixed(1)}:${y.toFixed(1)}:enable='between(t,${t0},${t1})'[${out}]`,
@@ -183,6 +190,15 @@ function clipSrcH(p: Project, clip: VideoClip | AudioClip): number {
   return p.assets[clip.assetId]?.height ?? p.settings.height;
 }
 
+/** Source dims after applying the clip's crop — fits/overlays use these. */
+function clipSrcDims(p: Project, clip: VideoClip): { w: number; h: number } {
+  const cr = clip.crop;
+  return {
+    w: clipSrcW(p, clip) * (cr ? Math.max(0.01, 1 - cr.left - cr.right) : 1),
+    h: clipSrcH(p, clip) * (cr ? Math.max(0.01, 1 - cr.top - cr.bottom) : 1),
+  };
+}
+
 /** fit factor — mirrors compositor: "cover" crops overflow, "contain" letterboxes. */
 function fitFactor(clip: Clip, W: number, H: number, srcW: number, srcH: number): number {
   const cover = "fit" in clip && clip.fit === "cover";
@@ -207,11 +223,10 @@ function videoChain(project: Project, clip: VideoClip, inputIdx: number): string
   const fpsF = project.settings.fps.num / project.settings.fps.den;
   const tr = "static" in clip.transform ? clip.transform.static : clip.transform.keys[0]?.value;
   const sx = tr?.scaleX ?? 1, sy = tr?.scaleY ?? 1;
-  const srcW = clipSrcW(project, clip);
-  const srcH = clipSrcH(project, clip);
-  const fit = fitFactor(clip, W, H, srcW, srcH);
-  const w = Math.max(2, Math.round(srcW * fit * sx));
-  const h = Math.max(2, Math.round(srcH * fit * sy));
+  const src = clipSrcDims(project, clip);
+  const fit = fitFactor(clip, W, H, src.w, src.h);
+  const w = Math.max(2, Math.round(src.w * fit * sx));
+  const h = Math.max(2, Math.round(src.h * fit * sy));
 
   const f: string[] = [];
   f.push(`trim=start=${sec(clip.sourceIn)}:end=${sec(clip.sourceOut)}`);
@@ -221,8 +236,14 @@ function videoChain(project: Project, clip: VideoClip, inputIdx: number): string
     if (clip.speed < 0) f.push("reverse");
   }
   f.push(`fps=${fpsF}`);
+  const cr = clip.crop;
+  if (cr) {
+    f.push(`crop=iw*${(1 - cr.left - cr.right).toFixed(4)}:ih*${(1 - cr.top - cr.bottom).toFixed(4)}:iw*${cr.left.toFixed(4)}:ih*${cr.top.toFixed(4)}`);
+  }
   f.push(`scale=${w}:${h}`);
   f.push("setsar=1");
+  if (clip.flipH) f.push("hflip");
+  if (clip.flipV) f.push("vflip");
   if (tr?.rotation) f.push(`rotate=${tr.rotation}:c=none:ow=${w}:oh=${h}`);
   if (tr && tr.opacity < 1) f.push(`format=rgba,colorchannelmixer=aa=${tr.opacity.toFixed(3)}`);
   // effect mapping (mirrors the compositor's uniforms, approximate)

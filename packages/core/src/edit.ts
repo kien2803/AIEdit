@@ -1,7 +1,8 @@
-import type { Clip, ClipId, Project } from "./model.js";
+import type { AudioClip, Clip, ClipId, Project, VideoClip } from "./model.js";
 import type { Op } from "./ops.js";
 import type { TimeTicks } from "./time.js";
-import { clipEnd, findClip } from "./query.js";
+import { clipEnd, findClip, sourceTimeAt } from "./query.js";
+import { newId } from "./id.js";
 
 /**
  * Expand a clip selection to include every clip sharing a linkId with any
@@ -78,6 +79,44 @@ export function slideEditOps(project: Project, clipId: ClipId, delta: TimeTicks)
     { type: "clip.move", clipId: clip.id, start: clip.start + delta },
     { type: "clip.trim", clipId: b.id, edge: "in", delta },
   ];
+}
+
+export const DEFAULT_FREEZE_TICKS = 3 * 90_000;
+
+/**
+ * Freeze frame at `at` (timeline time): split the clip, hold the source
+ * frame for `hold` ticks, then resume playback from the frozen frame.
+ * Implemented as a timeRemap static on the held segment — so undo is a
+ * normal batch inverse and export takes the frame-render path.
+ * Returns [] when `at` isn't strictly inside a media clip.
+ */
+export function freezeClipOps(
+  project: Project,
+  clipId: ClipId,
+  at: TimeTicks,
+  hold: TimeTicks = DEFAULT_FREEZE_TICKS,
+): Op[] {
+  const loc = findClip(project, clipId);
+  if (!loc || loc.clip.kind !== "video") return []; // freeze is video-only (held audio frames are meaningless)
+  const c = loc.clip;
+  if (at <= c.start || at >= clipEnd(c) || hold <= 0) return [];
+  const srcAt = sourceTimeAt(c as VideoClip | AudioClip, at);
+  const holdDur = Math.min(hold, clipEnd(c) - at);
+
+  const rightId = newId("clip");
+  const ops: Op[] = [
+    { type: "clip.split", clipId, at, newClipId: rightId },
+    { type: "clip.set", clipId: rightId, patch: { timeRemap: { static: srcAt } } },
+  ];
+  if (clipEnd(c) - at > holdDur) {
+    // tail after the freeze resumes from srcAt (split inherits sourceIn=srcAt)
+    const restId = newId("clip");
+    ops.push(
+      { type: "clip.split", clipId: rightId, at: at + holdDur, newClipId: restId },
+      { type: "clip.set", clipId: restId, patch: { timeRemap: null } },
+    );
+  }
+  return ops;
 }
 
 /**

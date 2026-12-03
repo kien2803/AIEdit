@@ -27,9 +27,13 @@ uniform float uSaturation;
 uniform float uTemperature;
 uniform float uGrayscale;
 uniform float uVignette;
+uniform vec4 uCrop;      // edge fractions: left, top, right, bottom
 out vec4 frag;
 void main() {
-  vec4 c = texture(uTex, vUV);
+  vec2 uv = vec2(
+    uCrop.x + vUV.x * (1.0 - uCrop.x - uCrop.z),
+    uCrop.y + vUV.y * (1.0 - uCrop.y - uCrop.w));
+  vec4 c = texture(uTex, uv);
   vec3 rgb = c.rgb * exp2(uExposure);
   rgb = (rgb - 0.5) * uContrast + 0.5;
   float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -117,7 +121,7 @@ export class Compositor {
 
     this.uModel = gl.getUniformLocation(prog, "uModel")!;
     this.uniforms = {};
-    for (const n of ["uTex", "uOpacity", "uExposure", "uContrast", "uSaturation", "uTemperature", "uGrayscale", "uVignette"]) {
+    for (const n of ["uTex", "uOpacity", "uExposure", "uContrast", "uSaturation", "uTemperature", "uGrayscale", "uVignette", "uCrop"]) {
       this.uniforms[n] = gl.getUniformLocation(prog, n);
     }
     gl.enable(gl.BLEND);
@@ -173,6 +177,7 @@ export class Compositor {
     gl.uniform1f(this.u("uTemperature"), post.temperature);
     gl.uniform1f(this.u("uGrayscale"), post.grayscale);
     gl.uniform1f(this.u("uVignette"), post.vignette);
+    gl.uniform4f(this.u("uCrop"), 0, 0, 0, 0);
     const identity = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     gl.uniformMatrix3fv(this.uModel, false, identity);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -253,15 +258,24 @@ export class Compositor {
     gl.uniform1f(this.u("uGrayscale"), fx.grayscale);
     gl.uniform1f(this.u("uVignette"), fx.vignette);
 
+    // source crop: remap texture UVs into the kept region; fit math uses
+    // the cropped source size
+    const crop = "crop" in clip ? clip.crop : undefined;
+    gl.uniform4f(this.u("uCrop"),
+      crop?.left ?? 0, crop?.top ?? 0, crop?.right ?? 0, crop?.bottom ?? 0);
+    const effW = srcW * (crop ? 1 - crop.left - crop.right : 1);
+    const effH = srcH * (crop ? 1 - crop.top - crop.bottom : 1);
+
     // contain-fit (letterbox) or cover-fit (crop overflow) into project frame
     const cover = "fit" in clip && clip.fit === "cover";
-    const fit = cover ? Math.max(this.W / srcW, this.H / srcH) : Math.min(this.W / srcW, this.H / srcH);
-    const w = srcW * fit * tr.scaleX;
-    const h = srcH * fit * tr.scaleY;
+    const fit = cover ? Math.max(this.W / effW, this.H / effH) : Math.min(this.W / effW, this.H / effH);
+    const w = effW * fit * tr.scaleX;
+    const h = effH * fit * tr.scaleY;
     // model: scale to NDC, rotate, translate (project px -> NDC)
+    // flip = mirrored clip-local scale
     const cos = Math.cos(tr.rotation), sin = Math.sin(tr.rotation);
-    const sx = (w / 2) / (this.W / 2);
-    const sy = (h / 2) / (this.H / 2);
+    const sx = (w / 2) / (this.W / 2) * (clip.flipH ? -1 : 1);
+    const sy = (h / 2) / (this.H / 2) * (clip.flipV ? -1 : 1);
     const tx = (tr.x + (drawFx?.offsetX ?? 0)) / (this.W / 2);
     const ty = -tr.y / (this.H / 2); // y down in project space
     // column-major mat3 for WebGL

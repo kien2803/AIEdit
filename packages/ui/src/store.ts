@@ -6,7 +6,7 @@ import {
   findClip, makeScene, makeSceneClip, makeShapeElement, makeSceneTextElement,
   makeAdjustmentClip, newId, resolvePlacement, rippleDeleteOps, sec, serializeProject,
   timelineEnd, ticks, validateOps, AI_ALLOWED_OPS,
-  expandLinked, rollEditOps, slideEditOps, slipEditOps,
+  expandLinked, rollEditOps, slideEditOps, slipEditOps, freezeClipOps,
 } from "@aiedit/core";
 import { PreviewPlayer } from "@aiedit/engine";
 import { buildExportPlan, buildFramePlan, needsFrameRender, WasmRunner, ExportCancelledError, type ExportSignal } from "@aiedit/export";
@@ -138,6 +138,8 @@ interface EditorState {
   addMotionGraphicScene(): void;
   addPromoVideo(): void;
   splitAtPlayhead(): void;
+  /** Freeze frame: split selected video clip(s) at the playhead and hold the frame. */
+  freezeAtPlayhead(): void;
   deleteSelected(ripple?: boolean): void;
   /** Markers on the timeline ruler. */
   addMarker(): void;
@@ -1358,6 +1360,21 @@ export const useEditor = create<EditorState>((set, get) => {
         }
       }
       if (ops.length) s.dispatch(ops, "split");
+    },
+
+    freezeAtPlayhead: () => {
+      const s = get();
+      const t = s.playhead;
+      const ops: Op[] = [];
+      const targets = s.selection.length
+        ? s.project.tracks.flatMap((tr) => tr.clips.filter((c) => s.selection.includes(c.id)))
+        : s.project.tracks.flatMap((tr) => tr.clips);
+      for (const c of targets) {
+        if (c.kind === "video" && c.start < t && t < c.start + c.duration) {
+          ops.push(...freezeClipOps(s.project, c.id, t));
+        }
+      }
+      if (ops.length) s.dispatch(ops, "freeze frame");
     },
 
     dropOnTimeline: (assetId, at, trackIndex) => {

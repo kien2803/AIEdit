@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyOps, createProject, createTrack, makeAudioClip, makeVideoClip,
-  makeTextClip, sec, type MediaAsset, type Project,
+  makeTextClip, sec, type MediaAsset, type Project, type VideoClip,
 } from "@aiedit/core";
 import { buildExportPlan, buildFramePlan, needsFrameRender } from "../src/plan.js";
 
@@ -61,6 +61,37 @@ describe("buildExportPlan", () => {
     expect(plan.filterComplex).toContain("adelay=3000|3000");
   });
 
+  it("negative speed maps to setpts + reverse (video + audio)", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(10), speed: -2 }]);
+    const plan = buildExportPlan(p);
+    const fc = plan.filterComplex;
+    expect(fc).toContain("setpts=PTS/2");
+    expect(fc).toContain("reverse");
+    expect(fc).toContain("areverse");
+  });
+
+  it("crop + flip map to ffmpeg crop/hflip/vflip filters", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) }]);
+    const c = p.tracks[0]!.clips[0] as VideoClip;
+    c.crop = { left: 0.25, top: 0.1, right: 0.25, bottom: 0.1 };
+    c.flipH = true;
+    c.flipV = true;
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("crop=iw*0.5000:ih*0.8000:iw*0.2500:ih*0.1000");
+    expect(fc).toContain("hflip");
+    expect(fc).toContain("vflip");
+  });
+
+  it("flipped text clip flips its PNG input", () => {
+    const p = createProject({ width: 1280, height: 720 });
+    p.tracks.push(createTrack("text", "T1", "t1"));
+    const tc = makeTextClip({ start: 0, duration: sec(3), content: "hi" });
+    tc.id = "tx1";
+    tc.flipH = true;
+    p.tracks[0]!.clips.push(tc);
+    expect(buildExportPlan(p, { tx1: { w: 200, h: 80 } }).filterComplex).toContain("hflip");
+  });
+
   it("text clip becomes a looped PNG input", () => {
     const p = createProject({ width: 1280, height: 720 });
     p.tracks.push(createTrack("text", "T1", "t1"));
@@ -91,6 +122,12 @@ describe("buildFramePlan (P8)", () => {
     const argv = plan.videoArgv.join(" ");
     expect(argv).toContain("-i concat:chunk000.mjpeg|chunk001.mjpeg|chunk002.mjpeg|chunk003.mjpeg");
     expect(argv).toContain("image2pipe");
+  });
+
+  it("timeRemap (freeze / speed ramp) forces the frame-render path", () => {
+    const p = frameProject();
+    (p.tracks[0]!.clips[0] as VideoClip).timeRemap = { static: sec(2) };
+    expect(needsFrameRender(p)).toBe(true);
   });
 
   it("track transitions force the frame-render path", () => {
