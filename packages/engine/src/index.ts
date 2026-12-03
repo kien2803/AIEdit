@@ -7,3 +7,4 @@ export * from "./player.js";
 export * from "./sceneRenderer.js";
 export * from "./mask.js";
 export * from "./lut.js";
+export * from "./audioGraph.js";

@@ -138,6 +138,24 @@ interface ClipBase {
   flipV?: boolean;
   /** Alpha masks over the drawn quad (multiplied into alpha; export = frame-render). */
   masks?: Mask[];
+  /** Keyframed gain override (clip-local time → multiplier); scalar `gain` is the fallback. */
+  gainTrack?: Keyframed<number>;
+  /** Keyframed pan (-1..1); scalar `pan`/0 is the fallback. Media clips only. */
+  panTrack?: Keyframed<number>;
+  /** Per-clip audio processing chain (media clips only). */
+  audioFx?: AudioFx;
+}
+
+/** Per-clip audio processing — maps to WebAudio nodes in preview, ffmpeg filters in export. */
+export interface AudioFx {
+  /** Shelf gains in dB: lowshelf ~200Hz, peaking ~1kHz, highshelf ~4kHz. */
+  eqLow?: number | undefined;
+  eqMid?: number | undefined;
+  eqHigh?: number | undefined;
+  /** Dynamics compressor — presence enables it. */
+  comp?: { threshold: number; ratio: number; attack: number; release: number } | undefined;
+  /** Hard limiter on top. */
+  limiter?: boolean | undefined;
 }
 
 export interface TransitionSpec {
@@ -189,6 +207,8 @@ export interface VideoClip extends ClipBase {
   /** Speed ramp / freeze frame: clip-local ticks -> source ticks (absolute). */
   timeRemap?: Keyframed<TimeTicks>;
   gain: number; // linear multiplier, 1 = unity
+  /** Scalar pan for the clip's audio (-1..1); 0 = center. */
+  pan?: number;
   /** Audio fade durations at clip edges (CapCut-style). */
   fadeIn?: TimeTicks;
   fadeOut?: TimeTicks;

@@ -1,5 +1,5 @@
 import type { AdjustmentClip, AudioClip, Clip, FootageElement, MediaAsset, Project, Scene, SceneClip, SceneElement, Track, VideoClip } from "@aiedit/core";
-import { clipEnd, sceneTimeAt, sourceTimeAt, ticks, timelineEnd, transitionProgress, findElementIn } from "@aiedit/core";
+import { clipEnd, sample, sceneTimeAt, sourceTimeAt, ticks, timelineEnd, transitionProgress, findElementIn } from "@aiedit/core";
 import type { TimeTicks } from "@aiedit/core";
 import { PlaybackClock } from "./clock.js";
 import { Compositor } from "./compositor.js";
@@ -8,6 +8,7 @@ import { activeClipsAt, transitionAt } from "./resolve.js";
 import { CanvasSceneRenderer, type SceneRenderContext } from "./sceneRenderer.js";
 import { uniformsFor, NEUTRAL_UNIFORMS } from "./effects.js";
 import { rasterizeMasks } from "./mask.js";
+import { AudioGraph } from "./audioGraph.js";
 
 const DRIFT_TOLERANCE_S = 0.08;
 
@@ -26,6 +27,7 @@ export class PreviewPlayer {
   private textRenderers = new Map<string, { canvas: HTMLCanvasElement; dirtyFor: string }>();
   private maskCanvases = new Map<string, { canvas: HTMLCanvasElement; dirtyFor: string }>();
   private sceneRenderer = new CanvasSceneRenderer();
+  private audio = new AudioGraph();
 
   constructor(private canvas: HTMLCanvasElement, project: Project) {
     this.project = project;
@@ -56,6 +58,7 @@ export class PreviewPlayer {
 
   play(): void {
     if (this.clock.now() >= timelineEnd(this.project)) this.clock.seek(0);
+    this.audio.resume(); // autoplay policy — called on a user gesture path
     this.clock.play();
     this.startLoop();
   }
@@ -180,11 +183,37 @@ export class PreviewPlayer {
         const handle = this.pool.ensure(clip);
         if (handle?.el instanceof HTMLVideoElement) {
           this.syncElement(handle.el, clip, t);
-          this.applyAudioState(handle.el, clip, track.muted, t);
+          this.applyAudioState(handle.el, clip, track.muted, t, this.xfadeMul(track, clip, t));
         }
       } else if (clip.kind === "video") {
         const el = this.pool.get(clip.id)?.el;
-        if (el instanceof HTMLVideoElement) this.applyAudioState(el, clip, track.muted, t);
+        if (el instanceof HTMLVideoElement) this.applyAudioState(el, clip, track.muted, t, this.xfadeMul(track, clip, t));
+      }
+    }
+
+    // A/B audio tails (M5): the outgoing clip keeps sounding through the
+    // transition window on its borrowed source tail, fading out as the
+    // incoming clip fades in.
+    for (const track of p.tracks) {
+      if (track.muted) continue;
+      for (const tr of track.transitions ?? []) {
+        const b = track.clips.find((c) => c.id === tr.bId);
+        if (!b || t < b.start || t >= b.start + tr.duration) continue;
+        const a = track.clips.find((c) => c.id === tr.aId);
+        if (!a || (a.kind !== "video" && a.kind !== "audio") || !a.enabled) continue;
+        if (activeIds.has(a.id)) continue; // still on the timeline — handled above
+        const asset = p.assets[a.assetId];
+        if (!asset?.hasAudio) continue;
+        // borrowed-tail source position (linear continuation past sourceOut;
+        // timeRemap tails approximate linearly)
+        const src = a.sourceIn + Math.round((t - a.start) * Math.abs(a.speed));
+        if (asset.durationTicks !== undefined && src >= asset.durationTicks) continue;
+        const handle = this.pool.ensure(a);
+        if (!(handle?.el instanceof HTMLVideoElement)) continue;
+        activeIds.add(a.id);
+        this.syncRaw(handle.el, src, this.clock.playing ? Math.abs(a.speed) * this.clock.rate : 0);
+        const prog = transitionProgress(tr.timing, (t - b.start) / tr.duration);
+        this.applyAudioState(handle.el, a, track.muted, t, 1 - prog);
       }
     }
 
@@ -308,14 +337,32 @@ export class PreviewPlayer {
     }
   }
 
-  private applyAudioState(el: HTMLVideoElement, clip: VideoClip | AudioClip, trackMuted: boolean, t: TimeTicks): void {
+  /**
+   * Fade multiplier for the INCOMING side of an A/B transition window
+   * (the outgoing side is handled as a borrowed tail in renderAt).
+   */
+  private xfadeMul(track: Track, clip: Clip, t: TimeTicks): number {
+    const tr = track.transitions?.find((x) => x.bId === clip.id);
+    if (!tr || t < clip.start || t >= clip.start + tr.duration) return 1;
+    return transitionProgress(tr.timing, (t - clip.start) / tr.duration);
+  }
+
+  private applyAudioState(el: HTMLVideoElement, clip: VideoClip | AudioClip, trackMuted: boolean, t: TimeTicks, fadeMul = 1): void {
     const local = t - clip.start;
-    let fade = 1;
-    if (clip.fadeIn && clip.fadeIn > 0) fade = Math.min(fade, local / clip.fadeIn);
-    if (clip.fadeOut && clip.fadeOut > 0) fade = Math.min(fade, (clip.duration - local) / clip.fadeOut);
+    let fade = fadeMul;
+    if (local >= 0 && local <= clip.duration) {
+      if (clip.fadeIn && clip.fadeIn > 0) fade = Math.min(fade, local / clip.fadeIn);
+      if (clip.fadeOut && clip.fadeOut > 0) fade = Math.min(fade, (clip.duration - local) / clip.fadeOut);
+    }
     fade = Math.max(0, Math.min(1, fade));
-    el.muted = trackMuted || !clip.enabled || clip.gain <= 0 || fade <= 0;
-    el.volume = Math.max(0, Math.min(1, clip.gain * fade));
+    const at = Math.max(0, Math.min(clip.duration - 1, local));
+    const gain = clip.gainTrack ? sample(clip.gainTrack, at) : clip.gain;
+    const pan = clip.panTrack ? sample(clip.panTrack, at) : (clip.pan ?? 0);
+    const silent = trackMuted || !clip.enabled || gain <= 0 || fade <= 0;
+    if (!this.audio.apply(el, silent ? 0 : gain * fade, pan, clip.audioFx)) {
+      el.muted = silent;
+      el.volume = Math.max(0, Math.min(1, gain * fade));
+    }
   }
 
   /** Rasterized union of clip.masks in drawn-quad space (rebuilt when masks change). */

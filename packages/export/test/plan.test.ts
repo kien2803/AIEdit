@@ -191,3 +191,59 @@ describe("buildFramePlan (P8)", () => {
     expect(needsFrameRender(p)).toBe(true);
   });
 });
+
+describe("audio engine (M5)", () => {
+  it("audioFx maps to equalizer/acompressor/alimiter filters", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(10) }]);
+    (p.tracks[0]!.clips[0] as VideoClip).audioFx = {
+      eqLow: 6, eqMid: -3, eqHigh: 2,
+      comp: { threshold: -20, ratio: 4, attack: 0.01, release: 0.2 },
+      limiter: true,
+    };
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("equalizer=f=200");
+    expect(fc).toContain("equalizer=f=1000");
+    expect(fc).toContain("equalizer=f=4000");
+    expect(fc).toContain("acompressor=");
+    expect(fc).toContain("alimiter=");
+  });
+
+  it("keyframed gain emits a per-frame volume expression", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(10) }]);
+    (p.tracks[0]!.clips[0] as VideoClip).gainTrack = {
+      keys: [
+        { at: 0, value: 0, ease: { kind: "linear" } },
+        { at: sec(5), value: 1, ease: { kind: "linear" } },
+      ],
+    };
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("volume=volume='if(lt(t,5)");
+    expect(fc).toContain("eval=frame");
+  });
+
+  it("keyframed pan uses channelsplit + per-channel volume expr", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(10) }], "audio");
+    (p.tracks[0]!.clips[0] as VideoClip).panTrack = {
+      keys: [
+        { at: 0, value: -1, ease: { kind: "linear" } },
+        { at: sec(10), value: 1, ease: { kind: "linear" } },
+      ],
+    };
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("channelsplit");
+    expect(fc).toContain("cos((");
+    expect(fc).toContain("sin((");
+  });
+
+  it("A/B transition extends audio tail + fades in/out", () => {
+    const p = proj([
+      { id: "a", assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) },
+      { id: "b", assetId: "a1", start: sec(5), sourceIn: sec(10), sourceOut: sec(15) },
+    ]);
+    p.tracks[0]!.transitions = [{ id: "tr1", aId: "a", bId: "b", duration: sec(1), timing: "linear", presentation: "crossfade" }];
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("atrim=start=0:end=6");      // tail borrows source
+    expect(fc).toContain("afade=t=out:st=5:d=1");    // tail fades out
+    expect(fc).toContain("afade=t=in:st=0:d=1");     // incoming fades in
+  });
+});

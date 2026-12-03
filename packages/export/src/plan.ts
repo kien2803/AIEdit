@@ -307,10 +307,34 @@ function eqParams(effects: { enabled: boolean; type: string; params: Record<stri
   return parts.length ? parts.join(",") : null;
 }
 
-/** Filter chain producing a clip's audio, or null. */
-function audioChain(clip: VideoClip | AudioClip, inputIdx: number, outLbl: string): string | null {
+/**
+ * Nested if-expression evaluating a Keyframed<number> piecewise-linearly in
+ * chain-local seconds ('t'). Non-hold eases are approximated by linear ramps.
+ */
+function keyExpr(k: { static?: number; keys?: { at: number; value: number; ease: { kind: string } }[] }, fallback: number): string {
+  if ("static" in k && k.static !== undefined) return k.static.toFixed(4);
+  const keys = [...(k.keys ?? [])].sort((a, b) => a.at - b.at);
+  if (!keys.length) return fallback.toFixed(4);
+  let expr = keys[keys.length - 1]!.value.toFixed(4);
+  for (let i = keys.length - 2; i >= 0; i--) {
+    const a = keys[i]!, b = keys[i + 1]!;
+    const t0 = sec(a.at), t1 = sec(b.at);
+    const dtSec = Math.max(1e-6, (b.at - a.at) / 90000);
+    const slope = ((b.value - a.value) / dtSec).toFixed(6);
+    const seg = a.ease.kind === "hold" ? a.value.toFixed(4) : `(${a.value.toFixed(4)}+${slope}*(t-${t0}))`;
+    expr = `if(lt(t,${t1}),${seg},${expr})`;
+  }
+  return expr;
+}
+
+/** Filter chain producing a clip's audio, or null. `x` = A/B transition roles (M5). */
+function audioChain(
+  clip: VideoClip | AudioClip, inputIdx: number, outLbl: string,
+  x?: { tail?: TimeTicks; inDur?: TimeTicks },
+): string | null {
   const f: string[] = [];
-  f.push(`atrim=start=${sec(clip.sourceIn)}:end=${sec(clip.sourceOut)}`);
+  const tailSrc = x?.tail ? Math.round(x.tail * Math.abs(clip.speed)) : 0;
+  f.push(`atrim=start=${sec(clip.sourceIn)}:end=${sec(clip.sourceOut + tailSrc)}`);
   f.push("asetpts=PTS-STARTPTS");
   let sp = Math.abs(clip.speed);
   if (clip.speed < 0) f.push("areverse");
@@ -319,19 +343,46 @@ function audioChain(clip: VideoClip | AudioClip, inputIdx: number, outLbl: strin
   if (sp !== 1) f.push(`atempo=${sp.toFixed(4)}`);
   // audio fades (mirror player.applyAudioState's linear gain ramp)
   if (clip.fadeIn && clip.fadeIn > 0) f.push(`afade=t=in:st=0:d=${sec(clip.fadeIn)}`);
-  if (clip.fadeOut && clip.fadeOut > 0) {
+  if (!x?.tail && clip.fadeOut && clip.fadeOut > 0) {
     f.push(`afade=t=out:st=${sec(Math.max(0, clip.duration - clip.fadeOut))}:d=${sec(clip.fadeOut)}`);
   }
-  const pan = clip.kind === "audio" ? clip.pan : 0;
-  if (pan !== 0) {
-    const l = Math.cos(((pan + 1) * Math.PI) / 4).toFixed(4);
-    const r = Math.sin(((pan + 1) * Math.PI) / 4).toFixed(4);
-    f.push(`pan=stereo|c0=${l}*c0|c1=${r}*c1`);
+  // A/B crossfade: incoming fades in, outgoing tail fades out past the cut
+  if (x?.inDur) f.push(`afade=t=in:st=0:d=${sec(x.inDur)}`);
+  if (x?.tail) f.push(`afade=t=out:st=${sec(clip.duration)}:d=${sec(x.tail)}`);
+  // per-clip audio processing (M5)
+  const ax = clip.audioFx;
+  if (ax?.eqLow) f.push(`equalizer=f=200:t=h:w=200:g=${ax.eqLow.toFixed(1)}`);
+  if (ax?.eqMid) f.push(`equalizer=f=1000:t=h:w=800:g=${ax.eqMid.toFixed(1)}`);
+  if (ax?.eqHigh) f.push(`equalizer=f=4000:t=h:w=1500:g=${ax.eqHigh.toFixed(1)}`);
+  if (ax?.comp) {
+    const thr = Math.pow(10, ax.comp.threshold / 20).toFixed(4); // dB -> amplitude
+    f.push(`acompressor=threshold=${thr}:ratio=${ax.comp.ratio.toFixed(2)}:attack=${(ax.comp.attack * 1000).toFixed(1)}:release=${(ax.comp.release * 1000).toFixed(1)}`);
   }
-  if (clip.gain !== 1) f.push(`volume=${clip.gain.toFixed(3)}`);
+  if (ax?.limiter) f.push("alimiter=limit=1:level=disabled");
+  // gain: scalar or keyframed (per-frame volume expression)
+  if (clip.gainTrack) {
+    f.push(`volume=volume='${keyExpr(clip.gainTrack, clip.gain)}':eval=frame`);
+  } else if (clip.gain !== 1) {
+    f.push(`volume=${clip.gain.toFixed(3)}`);
+  }
+  const panBase = clip.pan ?? 0;
   // delay audio so it lands at the clip's timeline position
   const delayMs = Math.round(ticks.toSeconds(clip.start) * 1000);
   if (delayMs > 0) f.push(`adelay=${delayMs}|${delayMs}`);
+  if (clip.panTrack) {
+    // keyframed constant-power pan: split stereo, per-channel volume expr
+    const pExpr = keyExpr(clip.panTrack, panBase);
+    const L = `La${outLbl}`, R = `Ra${outLbl}`, L2 = `Lb${outLbl}`, R2 = `Rb${outLbl}`;
+    return `[${inputIdx}:a]${f.join(",")},channelsplit=channel_layout=stereo[${L}][${R}];` +
+      `[${L}]volume='cos((${pExpr}+1)*0.7854)':eval=frame[${L2}];` +
+      `[${R}]volume='sin((${pExpr}+1)*0.7854)':eval=frame[${R2}];` +
+      `[${L2}][${R2}]join=inputs=2:channel_layout=stereo[${outLbl}]`;
+  }
+  if (panBase !== 0) {
+    const l = Math.cos(((panBase + 1) * Math.PI) / 4).toFixed(4);
+    const r = Math.sin(((panBase + 1) * Math.PI) / 4).toFixed(4);
+    f.push(`pan=stereo|c0=${l}*c0|c1=${r}*c1`);
+  }
   return `[${inputIdx}:a]${f.join(",")}[${outLbl}]`;
 }
 
@@ -363,7 +414,23 @@ function buildAudioSection(
       const idx = assetFile(clip.assetId);
       jobs++;
       const lbl = `a${jobs}`;
-      const chain = audioChain(clip, idx, lbl);
+      // A/B transition roles: outgoing borrows a source tail and fades out
+      // through the window; incoming fades in over it.
+      let x: { tail?: TimeTicks; inDur?: TimeTicks } | undefined;
+      const out = track.transitions?.find((tr) => tr.aId === clip.id);
+      if (out) {
+        const b = track.clips.find((c) => c.id === out.bId);
+        if (b) {
+          const headroom = asset.durationTicks === undefined
+            ? out.duration
+            : Math.max(0, Math.floor((asset.durationTicks - clip.sourceOut) / Math.abs(clip.speed)));
+          const tail = Math.min(out.duration, headroom);
+          if (tail > 0) x = { tail };
+        }
+      }
+      const inc = track.transitions?.find((tr) => tr.bId === clip.id);
+      if (inc) x = { ...(x ?? {}), inDur: inc.duration };
+      const chain = audioChain(clip, idx, lbl, x);
       if (chain) filters.push(chain);
       labels.push(`[${lbl}]`);
     }

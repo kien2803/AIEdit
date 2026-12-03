@@ -1,6 +1,6 @@
 import { produce, type Draft } from "immer";
 import type {
-  AdjustmentClip, AudioClip, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, Marker, Mask, MediaAsset,
+  AdjustmentClip, AudioClip, AudioFx, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, Marker, Mask, MediaAsset,
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
   TextStyle, Track, TrackId, TrackTransition, Transform, VideoClip,
 } from "./model.js";
@@ -52,15 +52,18 @@ export type Op =
   | { type: "element.add"; sceneId: SceneId; element: SceneElement; parentGroupId?: string }
   | { type: "element.remove"; sceneId: SceneId; elementId: string }
   | { type: "element.set"; sceneId: SceneId; elementId: string; patch: ElementPatch }
-  /** Set a keyframe on a clip's animatable field (currently: "transform"). */
-  | { type: "key.set"; clipId: ClipId; field: "transform"; at: TimeTicks; value: Transform; ease?: EaseSpec }
-  | { type: "key.remove"; clipId: ClipId; field: "transform"; at: TimeTicks }
+  /** Set a keyframe on a clip's animatable field (transform, or scalar gain/pan on media clips). */
+  | { type: "key.set"; clipId: ClipId; field: ClipKeyField; at: TimeTicks; value: Transform | number; ease?: EaseSpec }
+  | { type: "key.remove"; clipId: ClipId; field: ClipKeyField; at: TimeTicks }
   /** Convert a field between static and keyframed. */
-  | { type: "key.toggle"; clipId: ClipId; field: "transform"; keyframed: boolean }
+  | { type: "key.toggle"; clipId: ClipId; field: ClipKeyField; keyframed: boolean }
   /** First-class A/B transition objects on a track (see TrackTransition). */
   | { type: "transition.add"; trackId: TrackId; transition: TrackTransition }
   | { type: "transition.remove"; trackId: TrackId; transitionId: string }
   | { type: "transition.set"; trackId: TrackId; transitionId: string; patch: Partial<TrackTransition> };
+
+/** Animatable clip fields reachable via key.* ops. */
+export type ClipKeyField = "transform" | "gain" | "pan";
 
 export interface AssetPatch {
   name?: string;
@@ -110,6 +113,8 @@ export interface ClipPatch {
   timeRemap?: Keyframed<TimeTicks> | null;
   /** Replace the clip's mask list (drawn-quad space; export = frame-render). */
   masks?: Mask[];
+  /** Per-clip audio chain (media clips only); null clears. */
+  audioFx?: Clip["audioFx"] | null;
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -267,6 +272,29 @@ function assertValid(p: Project, op: Op): void {
           const bad = validateMask(m);
           if (bad) throw new Error(`clip.set: ${bad}`);
         }
+      }
+      if (op.patch.audioFx !== undefined && op.patch.audioFx !== null && !isMediaClip(c)) {
+        throw new Error("clip.set: audioFx only applies to media clips");
+      }
+      break;
+    }
+    case "key.set": {
+      const loc = findClip(p, op.clipId);
+      if (!loc) throw new Error(`key.set: unknown clip ${op.clipId}`);
+      if (op.field !== "transform") {
+        if (!isMediaClip(loc.clip)) throw new Error(`key.set: ${op.field} requires a media clip`);
+        if (typeof op.value !== "number" || !Number.isFinite(op.value)) {
+          throw new Error(`key.set: ${op.field} value must be a number`);
+        }
+      }
+      break;
+    }
+    case "key.remove":
+    case "key.toggle": {
+      const loc = findClip(p, op.clipId);
+      if (!loc) throw new Error(`${op.type}: unknown clip ${op.clipId}`);
+      if (op.field !== "transform" && !isMediaClip(loc.clip)) {
+        throw new Error(`${op.type}: ${op.field} requires a media clip`);
       }
       break;
     }
@@ -446,20 +474,50 @@ function applyOne(d: Draft<Project>, op: Op): void {
     }
     case "key.set": {
       const loc = locate(d, op.clipId);
-      loc.clip.transform = setKey(loc.clip.transform as Keyframed<Transform>, op.at, op.value, op.ease) as never;
+      if (op.field === "transform") {
+        loc.clip.transform = setKey(loc.clip.transform as Keyframed<Transform>, op.at, op.value as Transform, op.ease) as never;
+      } else if (isMediaClip(loc.clip)) {
+        const c = loc.clip;
+        const base = op.field === "gain"
+          ? (c.gainTrack ?? { static: c.gain })
+          : (c.panTrack ?? { static: c.pan ?? 0 });
+        const next = setKey(base as Keyframed<number>, op.at, op.value as number, op.ease);
+        if (op.field === "gain") c.gainTrack = next;
+        else c.panTrack = next;
+      }
       break;
     }
     case "key.remove": {
       const loc = locate(d, op.clipId);
-      loc.clip.transform = removeKey(loc.clip.transform as Keyframed<Transform>, op.at) as never;
+      if (op.field === "transform") {
+        loc.clip.transform = removeKey(loc.clip.transform as Keyframed<Transform>, op.at) as never;
+      } else if (isMediaClip(loc.clip)) {
+        const c = loc.clip;
+        const cur = op.field === "gain" ? c.gainTrack : c.panTrack;
+        if (!cur) break;
+        const next = removeKey(cur as Keyframed<number>, op.at);
+        if (op.field === "gain") c.gainTrack = next;
+        else c.panTrack = next;
+      }
       break;
     }
     case "key.toggle": {
       const loc = locate(d, op.clipId);
-      const k = loc.clip.transform as Keyframed<Transform>;
-      loc.clip.transform = op.keyframed
-        ? (toKeyframed(k) as never)
-        : ({ static: staticOf(k) } as never);
+      const c = loc.clip;
+      if (op.field === "transform") {
+        const k = c.transform as Keyframed<Transform>;
+        c.transform = op.keyframed
+          ? (toKeyframed(k) as never)
+          : ({ static: staticOf(k) } as never);
+      } else if (isMediaClip(c)) {
+        if (op.field === "gain") {
+          if (op.keyframed) c.gainTrack = toKeyframed(c.gainTrack ?? { static: c.gain });
+          else { if (c.gainTrack) c.gain = staticOf(c.gainTrack); delete c.gainTrack; }
+        } else {
+          if (op.keyframed) c.panTrack = toKeyframed(c.panTrack ?? { static: c.pan ?? 0 });
+          else { if (c.panTrack) c.pan = staticOf(c.panTrack); delete c.panTrack; }
+        }
+      }
       break;
     }
     case "clip.slip": {
@@ -521,6 +579,10 @@ function applyOne(d: Draft<Project>, op: Op): void {
           if (p.timeRemap === null) delete c.timeRemap;
           else c.timeRemap = p.timeRemap as Draft<Keyframed<TimeTicks>>;
         }
+        if (p.audioFx !== undefined) {
+          if (p.audioFx === null) delete c.audioFx;
+          else c.audioFx = p.audioFx as Draft<AudioFx>;
+        }
         if (c.kind === "video") {
           if (p.fit !== undefined) c.fit = p.fit;
           if (p.crop !== undefined) {
@@ -529,7 +591,7 @@ function applyOne(d: Draft<Project>, op: Op): void {
           }
         }
       }
-      if (c.kind === "audio" && p.pan !== undefined) c.pan = p.pan;
+      if ((c.kind === "audio" || c.kind === "video") && p.pan !== undefined) c.pan = p.pan;
       if (c.kind === "text") {
         if (p.content !== undefined) c.content = p.content;
         if (p.textStyle) Object.assign(c.style, p.textStyle);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyOps, clipEnd, createProject, createTrack, expandLinked, findClip, freezeClipOps,
-  makeAudioClip, makeVideoClip, rippleInsertOps, rollEditOps, sec, slideEditOps, slipEditOps,
+  makeAudioClip, makeTextClip, makeVideoClip, rippleInsertOps, rollEditOps, sec, slideEditOps, slipEditOps,
   type MediaAsset, type Project,
 } from "../src/index.js";
 
@@ -318,5 +318,61 @@ describe("markers", () => {
     expect(restored.markers![0]!.label).toBe("in");
     const { next: n3 } = applyOps(n2, [{ type: "marker.remove", markerId: "m2" }]);
     expect(n3.markers).toHaveLength(1);
+  });
+});
+
+describe("audio engine (M5)", () => {
+  const seeded = () => {
+    const { p, trackId } = fixture();
+    const next = applyOps(p, [
+      { type: "clip.add", trackId, clip: makeVideoClip({ id: "v1", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(10) }) },
+    ]).next;
+    return { p: next, trackId };
+  };
+
+  it("key.toggle gain creates gainTrack from scalar; untoggle folds back", () => {
+    const { p } = seeded();
+    const { next } = applyOps(p, [{ type: "key.toggle", clipId: "v1", field: "gain", keyframed: true }]);
+    expect("keys" in media("v1", next).gainTrack!).toBe(true);
+    const { next: n2 } = applyOps(next, [
+      { type: "key.set", clipId: "v1", field: "gain", at: 0, value: 2 },
+      { type: "key.set", clipId: "v1", field: "gain", at: sec(4), value: 1.5 },
+    ]);
+    expect(media("v1", n2).gainTrack!).toHaveProperty("keys");
+    const { next: n3 } = applyOps(n2, [{ type: "key.toggle", clipId: "v1", field: "gain", keyframed: false }]);
+    const c = media("v1", n3);
+    expect(c.gainTrack).toBeUndefined();
+    expect(c.gain).toBe(2); // folds back to the first key's scalar value
+  });
+
+  it("key.set/remove on pan roundtrips via inverse", () => {
+    const { p } = seeded();
+    const { next, inverse } = applyOps(p, [
+      { type: "key.toggle", clipId: "v1", field: "pan", keyframed: true },
+      { type: "key.set", clipId: "v1", field: "pan", at: sec(1), value: -1 },
+      { type: "key.set", clipId: "v1", field: "pan", at: sec(3), value: 1 },
+    ]);
+    expect(media("v1", next).panTrack!).toHaveProperty("keys");
+    const restored = applyOps(next, inverse).next;
+    expect(media("v1", restored).panTrack).toBeUndefined();
+  });
+
+  it("clip.set audioFx applies and clears with null", () => {
+    const { p } = seeded();
+    const fx = { eqLow: 6, comp: { threshold: -20, ratio: 4, attack: 0.01, release: 0.2 }, limiter: true };
+    const { next, inverse } = applyOps(p, [{ type: "clip.set", clipId: "v1", patch: { audioFx: fx } }]);
+    expect(media("v1", next).audioFx).toEqual(fx);
+    const { next: n2 } = applyOps(next, [{ type: "clip.set", clipId: "v1", patch: { audioFx: null } }]);
+    expect(media("v1", n2).audioFx).toBeUndefined();
+    const restored = applyOps(next, inverse).next;
+    expect(media("v1", restored).audioFx).toBeUndefined();
+  });
+
+  it("key ops reject non-media clips", () => {
+    const { p } = seeded();
+    const n = applyOps(p, [
+      { type: "clip.add", trackId: "t1", clip: makeTextClip({ id: "tx", start: 0, duration: sec(2), content: "hi" }) },
+    ]).next;
+    expect(() => applyOps(n, [{ type: "key.set", clipId: "tx", field: "gain", at: 0, value: 0.5 }])).toThrow();
   });
 });

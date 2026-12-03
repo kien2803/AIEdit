@@ -1,5 +1,5 @@
 import React from "react";
-import type { Clip, CropRect, Mask, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
+import type { AudioClip, AudioFx, Clip, ClipKeyField, CropRect, Mask, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
 import { clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect, parseCubeLut } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
@@ -93,6 +93,8 @@ function ClipInspector({ clip }: { clip: Clip }) {
           {clip.kind === "video" && <FreezeRow clip={clip} />}
         </div>
       )}
+
+      {isMedia && <AudioSection clip={clip as VideoClip | AudioClip} />}
 
       {clip.kind === "video" && <CropFlipSection clip={clip} />}
 
@@ -190,6 +192,78 @@ function ClipInspector({ clip }: { clip: Clip }) {
   );
 }
 
+
+/** Keyframed gain/pan + EQ/comp/limiter chain (M5). */
+function AudioSection({ clip }: { clip: VideoClip | AudioClip }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const playhead = useEditor((s) => s.playhead);
+  const local = Math.max(0, Math.min(clip.duration - 1, playhead - clip.start));
+  const fx = clip.audioFx ?? {};
+  const setFx = (patch: Partial<AudioFx>) =>
+    dispatch([{ type: "clip.set", clipId: clip.id, patch: { audioFx: { ...fx, ...patch } } }], "audio fx");
+
+  const keyRow = (field: ClipKeyField & ("gain" | "pan"), label: string, min: number, max: number) => {
+    const track = field === "gain" ? clip.gainTrack : clip.panTrack;
+    const keyframed = !!track;
+    const scalar = field === "gain" ? clip.gain : (clip.pan ?? 0);
+    const value = keyframed ? sample(track!, local) : scalar;
+    return (
+      <div key={field}>
+        <Slider
+          label={label} value={value} min={min} max={max}
+          onChange={(v) => {
+            if (keyframed) {
+              dispatch([{ type: "key.set", clipId: clip.id, field, at: local, value: v }], `key ${field}`);
+            } else {
+              dispatch([{ type: "clip.set", clipId: clip.id, patch: field === "gain" ? { gain: v } : { pan: v } }], `set ${field}`);
+            }
+          }}
+        />
+        <div className="in-num">
+          <span>{keyframed && "keys" in track! ? `${track.keys.length} keys` : "static"}</span>
+          <button
+            className={keyframed ? "active" : ""}
+            title="Animate this value over the clip"
+            onClick={() => dispatch([{ type: "key.toggle", clipId: clip.id, field, keyframed: !keyframed }], `toggle ${field} keys`)}
+          >keys</button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="in-sec">
+      <h4>Audio</h4>
+      {keyRow("gain", "Gain", 0, 2)}
+      {keyRow("pan", "Pan", -1, 1)}
+      <Slider label="EQ low" value={fx.eqLow ?? 0} min={-12} max={12} step={0.5}
+        onChange={(v) => setFx({ eqLow: v })} />
+      <Slider label="EQ mid" value={fx.eqMid ?? 0} min={-12} max={12} step={0.5}
+        onChange={(v) => setFx({ eqMid: v })} />
+      <Slider label="EQ high" value={fx.eqHigh ?? 0} min={-12} max={12} step={0.5}
+        onChange={(v) => setFx({ eqHigh: v })} />
+      <label className="in-num">
+        <span>Compressor</span>
+        <input
+          type="checkbox" checked={!!fx.comp}
+          onChange={(e) => setFx({ comp: e.target.checked ? { threshold: -20, ratio: 3, attack: 0.01, release: 0.25 } : undefined })}
+        />
+      </label>
+      {fx.comp && (
+        <>
+          <Slider label="Threshold" value={fx.comp.threshold} min={-60} max={0} step={1}
+            onChange={(v) => setFx({ comp: { ...fx.comp!, threshold: v } })} />
+          <Slider label="Ratio" value={fx.comp.ratio} min={1} max={20} step={0.5}
+            onChange={(v) => setFx({ comp: { ...fx.comp!, ratio: v } })} />
+        </>
+      )}
+      <label className="in-num">
+        <span>Limiter</span>
+        <input type="checkbox" checked={!!fx.limiter} onChange={(e) => setFx({ limiter: e.target.checked })} />
+      </label>
+    </div>
+  );
+}
 
 /** Hold the current frame — splits at the playhead and timeRemaps a still. */
 function FreezeRow({ clip }: { clip: VideoClip }) {

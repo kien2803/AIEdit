@@ -97,6 +97,7 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
     P({ id: "crop", type: "object", label: "Crop", default: null, keyframable: false, description: "{left,top,right,bottom} edge fractions (video only)" }),
     P({ id: "timeRemap", type: "object", label: "Time remap", default: null, keyframable: false, description: "Keyframed<sourceTicks>; static value = freeze frame" }),
     P({ id: "masks", type: "object", label: "Masks", default: null, keyframable: false, description: "Mask[] in drawn-quad fractions (export = frame render)" }),
+    P({ id: "audioFx", type: "object", label: "Audio FX", default: null, keyframable: false, description: "{eqLow/eqMid/eqHigh dB, comp{threshold,ratio,attack,release}, limiter}" }),
   ],
 
   /* Mask geometry (normalized 0..1 in the drawn quad / scene frame). */
