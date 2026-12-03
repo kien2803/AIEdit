@@ -212,7 +212,11 @@ textarea { width: 100%; min-height: 48px; resize: vertical; }
 .cp-apply { margin-top: var(--space-2xs); font-size: var(--text-xs); }
 .cp-invalid { color: var(--color-warn); font-size: var(--text-xs); margin-top: var(--space-2xs); }
 .cp-input { display: flex; gap: var(--space-xs); padding: var(--space-xs); border-top: var(--rule-hair) solid var(--color-rule); }
-.cp-input input { flex: 1; }
+.cp-input input { flex: 1; min-width: 0; }
+.ag-top { display: flex; flex-direction: column; gap: var(--space-xs); padding: var(--space-xs) var(--space-sm); border-bottom: var(--rule-hair) solid var(--color-rule); }
+.cp-msg.ag-run-msg { max-width: 100%; width: 100%; align-self: stretch; }
+.ag-run-controls { float: right; display: inline-flex; gap: var(--space-2xs); }
+.ag-run-controls button { min-height: 20px; padding: 0 var(--space-2xs); font-size: var(--text-xs); }
 
 /* Right tabs */
 .right-tabs { display: flex; border-bottom: var(--rule-hair) solid var(--color-rule); }

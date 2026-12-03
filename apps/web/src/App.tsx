@@ -1,18 +1,17 @@
 import React, { useEffect } from "react";
-import { AgentPanel, AssetsPanel, ChatPanel, ErrorBoundary, Icon, Inspector, MediaBin, Preview, ProposalsBar, SettingsDialog, Timeline, useEditor } from "@aiedit/ui";
+import { AgentPanel, AssetsPanel, ErrorBoundary, Icon, Inspector, MediaBin, Preview, ProposalsBar, SettingsDialog, Timeline, useEditor } from "@aiedit/ui";
 
 function RightPanel(): React.ReactElement {
-  const [tab, setTab] = React.useState<"agent" | "inspector" | "chat" | "assets">("agent");
+  const [tab, setTab] = React.useState<"agent" | "inspector" | "assets">("agent");
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <div className="right-tabs">
-        <button className={tab === "agent" ? "active" : ""} onClick={() => setTab("agent")}>Agent</button>
+        <button className={tab === "agent" ? "active" : ""} onClick={() => setTab("agent")}>AI</button>
         <button className={tab === "assets" ? "active" : ""} onClick={() => setTab("assets")}>Assets</button>
         <button className={tab === "inspector" ? "active" : ""} onClick={() => setTab("inspector")}>Inspector</button>
-        <button className={tab === "chat" ? "active" : ""} onClick={() => setTab("chat")}>AI Chat</button>
       </div>
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-        {tab === "agent" ? <AgentPanel /> : tab === "assets" ? <AssetsPanel /> : tab === "inspector" ? <Inspector /> : <ChatPanel />}
+        {tab === "agent" ? <AgentPanel /> : tab === "assets" ? <AssetsPanel /> : <Inspector />}
       </div>
     </div>
   );
@@ -20,11 +19,22 @@ function RightPanel(): React.ReactElement {
 
 export function App(): React.ReactElement {
   useEffect(() => {
-    void useEditor.getState().restoreSession().then(() => {
+    void useEditor.getState().restoreSession().then(async () => {
       // ?demo=promo seeds the built-in app-promo scenes for a one-link demo.
       if (new URLSearchParams(location.search).get("demo") === "promo"
         && useEditor.getState().project.tracks.every((t) => t.clips.length === 0)) {
         useEditor.getState().addPromoVideo();
+      }
+      // ?open=<url> fetches + loads a project file (e.g. /gen/omnicast.aiedit.json)
+      const open = new URLSearchParams(location.search).get("open");
+      if (open) {
+        try {
+          const res = await fetch(open);
+          if (res.ok) {
+            const f = new File([await res.blob()], "project.aiedit.json", { type: "application/json" });
+            await useEditor.getState().loadProject(f);
+          }
+        } catch { /* unreachable project url — stay on current session */ }
       }
     });
   }, []);
