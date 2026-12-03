@@ -5,3 +5,5 @@ export * from "./mediaPool.js";
 export * from "./compositor.js";
 export * from "./player.js";
 export * from "./sceneRenderer.js";
+export * from "./mask.js";
+export * from "./lut.js";

@@ -45,6 +45,8 @@ export type Op =
   | { type: "effect.add"; clipId: ClipId; effect: EffectInstance }
   | { type: "effect.remove"; clipId: ClipId; effectId: string }
   | { type: "effect.setParam"; clipId: ClipId; effectId: string; key: string; value: number }
+  /** Replace an effect's non-numeric payload (LUT table, etc.); undefined clears. */
+  | { type: "effect.setData"; clipId: ClipId; effectId: string; data: unknown }
   | { type: "scene.upsert"; scene: Scene }
   | { type: "scene.remove"; sceneId: SceneId }
   | { type: "element.add"; sceneId: SceneId; element: SceneElement; parentGroupId?: string }
@@ -579,6 +581,15 @@ function applyOne(d: Draft<Project>, op: Op): void {
       if (e) e.params[op.key] = op.value;
       break;
     }
+    case "effect.setData": {
+      const loc = locate(d, op.clipId);
+      const e = loc.clip.effects.find((e) => e.id === op.effectId);
+      if (e) {
+        if (op.data === undefined) delete e.data;
+        else e.data = op.data;
+      }
+      break;
+    }
   }
 }
 
@@ -797,6 +808,11 @@ function inverseOf(p: Project, op: Op): Op[] {
       return prev !== undefined
         ? [{ type: "effect.setParam", clipId: op.clipId, effectId: op.effectId, key: op.key, value: prev }]
         : [];
+    }
+    case "effect.setData": {
+      const loc = findClip(p, op.clipId);
+      const e = loc?.clip.effects.find((e) => e.id === op.effectId);
+      return e ? [{ type: "effect.setData", clipId: op.clipId, effectId: op.effectId, data: e.data === undefined ? undefined : snapshot(e.data) }] : [];
     }
     case "transition.add":
       return [{ type: "transition.remove", trackId: op.trackId, transitionId: op.transition.id }];

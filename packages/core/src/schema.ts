@@ -172,6 +172,29 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
     P({ id: "saturation", type: "number", label: "Saturation", default: 1, min: 0, max: 4, step: 0.01, keyframable: false, rules: ["nonNegative"] }),
     P({ id: "temperature", type: "number", label: "Temperature", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
   ],
+  "effect.color.wheels": [
+    P({ id: "shadows", type: "number", label: "Shadows", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
+    P({ id: "midtones", type: "number", label: "Midtones", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
+    P({ id: "highlights", type: "number", label: "Highlights", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
+    P({ id: "tint", type: "number", label: "Tint", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
+    P({ id: "tintAmt", type: "number", label: "Tint amount", default: 0, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),
+  ],
+  "effect.color.hsl": [
+    P({ id: "hue", type: "number", label: "Hue", default: 0, min: -180, max: 180, step: 1, unit: "°", keyframable: false }),
+    P({ id: "saturation", type: "number", label: "Saturation", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
+    P({ id: "lightness", type: "number", label: "Lightness", default: 0, min: -1, max: 1, step: 0.01, keyframable: false }),
+  ],
+  "effect.color.curves": [
+    ...[0, 1, 2, 3, 4, 5, 6, 7].map((i) =>
+      P({ id: `p${i}`, type: "number" as const, label: `Curve ${(i / 7).toFixed(2)}`, default: i / 7, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval" as const] }),
+    ),
+  ],
+  "effect.fx.sharpen": [
+    P({ id: "amount", type: "number", label: "Amount", default: 0.3, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),
+  ],
+  "effect.color.lut": [
+    P({ id: "strength", type: "number", label: "Strength", default: 1, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),
+  ],
 };
 
 export function propsForTarget(target: PropTargetId): PropSpec[] {

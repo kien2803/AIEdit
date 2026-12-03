@@ -280,6 +280,17 @@ export interface EffectInstance {
   type: string;
   params: Record<string, number>;
   enabled: boolean;
+  /** Serializable non-numeric payload (e.g. LUT table for color.lut). */
+  data?: unknown;
+}
+
+/** Parsed 3D LUT payload carried in EffectInstance.data for "color.lut". */
+export interface LutData {
+  kind: "lut";
+  /** Cube edge size n — table has n³ RGB entries, index = b·n² + g·n + r. */
+  size: number;
+  /** Flat RGB floats 0..1, length size³·3. */
+  table: number[];
 }
 
 export const DEFAULT_TRANSFORM: Transform = {

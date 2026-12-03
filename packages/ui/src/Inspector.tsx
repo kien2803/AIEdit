@@ -1,7 +1,7 @@
 import React from "react";
 import type { Clip, CropRect, Mask, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
 import { clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
-import { EFFECT_REGISTRY, makeEffect } from "@aiedit/engine";
+import { EFFECT_REGISTRY, makeEffect, parseCubeLut } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
 import { useEditor } from "./store.js";
 import { GraphEditor } from "./GraphEditor.jsx";
@@ -161,8 +161,29 @@ function ClipInspector({ clip }: { clip: Clip }) {
         })}
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
           <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("color.basic", newId("fx")) }], "add color")}>+ Color</button>
+          <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("color.wheels", newId("fx")) }], "add wheels")}>+ Wheels</button>
+          <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("color.hsl", newId("fx")) }], "add hsl")}>+ HSL</button>
+          <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("color.curves", newId("fx")) }], "add curves")}>+ Curves</button>
+          <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("fx.sharpen", newId("fx")) }], "add sharpen")}>+ Sharpen</button>
           <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("style.grayscale", newId("fx")) }], "add bw")}>+ B&W</button>
           <button onClick={() => dispatch([{ type: "effect.add", clipId: clip.id, effect: makeEffect("style.vignette", newId("fx")) }], "add vignette")}>+ Vignette</button>
+          <button
+            title="Load a .cube LUT file (exports via frame-render path)"
+            onClick={() => {
+              const input = document.createElement("input");
+              input.type = "file";
+              input.accept = ".cube";
+              input.onchange = async () => {
+                const file = input.files?.[0];
+                if (!file) return;
+                const data = parseCubeLut(await file.text());
+                const fx = makeEffect("color.lut", newId("fx"));
+                fx.data = data;
+                dispatch([{ type: "effect.add", clipId: clip.id, effect: fx }], "add lut");
+              };
+              input.click();
+            }}
+          >+ LUT</button>
         </div>
       </div>
     </div>

@@ -92,6 +92,32 @@ describe("buildExportPlan", () => {
     expect(buildExportPlan(p, { tx1: { w: 200, h: 80 } }).filterComplex).toContain("hflip");
   });
 
+  it("color v2 effects map to ffmpeg filters (colorbalance/hue/curves/unsharp)", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) }]);
+    const c = p.tracks[0]!.clips[0] as VideoClip;
+    c.effects.push(
+      { id: "w", type: "color.wheels", enabled: true, params: { shadows: -0.2, midtones: 0, highlights: 0.4, tint: 0, tintAmt: 0 } },
+      { id: "h", type: "color.hsl", enabled: true, params: { hue: 30, saturation: -0.2, lightness: 0 } },
+      { id: "cv", type: "color.curves", enabled: true, params: { p0: 0, p1: 0.1, p2: 0.3, p3: 0.5, p4: 0.6, p5: 0.7, p6: 0.9, p7: 1 } },
+      { id: "sh", type: "fx.sharpen", enabled: true, params: { amount: 0.5 } },
+    );
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("colorbalance=");
+    expect(fc).toContain("hue=h=30.0:s=0.800");
+    expect(fc).toContain("curves=master=");
+    expect(fc).toContain("unsharp=5:5:1.00");
+  });
+
+  it("linear curves are a no-op in the filter graph", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) }]);
+    const c = p.tracks[0]!.clips[0] as VideoClip;
+    c.effects.push({
+      id: "cv", type: "color.curves", enabled: true,
+      params: { p0: 0, p1: 1 / 7, p2: 2 / 7, p3: 3 / 7, p4: 4 / 7, p5: 5 / 7, p6: 6 / 7, p7: 1 },
+    });
+    expect(buildExportPlan(p).filterComplex).not.toContain("curves=");
+  });
+
   it("text clip becomes a looped PNG input", () => {
     const p = createProject({ width: 1280, height: 720 });
     p.tracks.push(createTrack("text", "T1", "t1"));
@@ -141,6 +167,14 @@ describe("buildFramePlan (P8)", () => {
     (p.tracks[0]!.clips[0] as VideoClip).masks = [
       { id: "m1", shape: "ellipse", x: 0.5, y: 0.5, w: 0.6, h: 0.6, feather: 0.1, expansion: 0 },
     ];
+    expect(needsFrameRender(p)).toBe(true);
+  });
+
+  it("color.lut forces the frame-render path", () => {
+    const p = frameProject();
+    (p.tracks[0]!.clips[0] as VideoClip).effects.push(
+      { id: "l", type: "color.lut", enabled: true, params: { strength: 1 }, data: { kind: "lut", size: 2, table: new Array(24).fill(0.5) } },
+    );
     expect(needsFrameRender(p)).toBe(true);
   });
 

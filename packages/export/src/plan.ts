@@ -256,6 +256,7 @@ function eqParams(effects: { enabled: boolean; type: string; params: Record<stri
   let brightness = 0, contrast = 1, saturation = 1;
   let rr = 1, bb = 1;
   let vignette = 0;
+  const parts: string[] = [];
   for (const e of effects) {
     if (!e.enabled) continue;
     if (e.type === "color.basic") {
@@ -269,11 +270,33 @@ function eqParams(effects: { enabled: boolean; type: string; params: Record<stri
       saturation *= 1 - Math.max(0, Math.min(1, e.params["amount"] ?? 1));
     } else if (e.type === "style.vignette") {
       vignette = Math.max(vignette, e.params["amount"] ?? 0.5);
+    } else if (e.type === "color.wheels") {
+      // luma-band offsets → colorbalance (shadow/mid/high gains, rgb equal)
+      const s = e.params["shadows"] ?? 0, m = e.params["midtones"] ?? 0, h = e.params["highlights"] ?? 0;
+      if (s || m || h) {
+        const f = (v: number) => (v * 0.5).toFixed(3);
+        parts.push(`colorbalance=rs=${f(s)}:gs=${f(s)}:bs=${f(s)}:rm=${f(m)}:gm=${f(m)}:bm=${f(m)}:rh=${f(h)}:gh=${f(h)}:bh=${f(h)}`);
+      }
+      const tintAmt = e.params["tintAmt"] ?? 0;
+      if (tintAmt) parts.push(`hue=h=${(((e.params["tint"] ?? 0) * 90) * tintAmt).toFixed(1)}`);
+    } else if (e.type === "color.hsl") {
+      const hue = e.params["hue"] ?? 0, sat = e.params["saturation"] ?? 0;
+      if (hue || sat) parts.push(`hue=h=${hue.toFixed(1)}:s=${(1 + sat).toFixed(3)}`);
+      brightness += (e.params["lightness"] ?? 0) * 0.4;
+    } else if (e.type === "color.curves") {
+      const pts = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => e.params[`p${i}`] ?? i / 7);
+      const linear = pts.every((v, i) => Math.abs(v - i / 7) < 1e-4);
+      if (!linear) {
+        parts.push(`curves=master='${pts.map((v, i) => `${(i / 7).toFixed(4)}/${v.toFixed(4)}`).join(" ")}'`);
+      }
+    } else if (e.type === "fx.sharpen") {
+      const amt = e.params["amount"] ?? 0;
+      if (amt > 0) parts.push(`unsharp=5:5:${(amt * 2).toFixed(2)}`);
     }
+    // frameRenderOnly types (color.lut) — see needsFrameRender
   }
-  const parts: string[] = [];
   if (brightness !== 0 || contrast !== 1 || saturation !== 1) {
-    parts.push(`eq=brightness=${brightness.toFixed(3)}:contrast=${contrast.toFixed(3)}:saturation=${saturation.toFixed(3)}`);
+    parts.unshift(`eq=brightness=${brightness.toFixed(3)}:contrast=${contrast.toFixed(3)}:saturation=${saturation.toFixed(3)}`);
   }
   if (rr !== 1 || bb !== 1) {
     parts.push(`colorchannelmixer=rr=${rr.toFixed(3)}:bb=${bb.toFixed(3)}`);
@@ -351,8 +374,12 @@ function buildAudioSection(
 /**
  * True when the timeline contains features the filter-graph path can't express
  * (scene/adjustment clips, animated transforms, time remaps, transitions,
- * masks) — the compositor must render frames for preview-accurate output.
+ * masks, frame-render-only effects) — the compositor must render frames for
+ * preview-accurate output.
  */
+/** Keep in sync with EFFECT_REGISTRY entries flagged frameRenderOnly. */
+const FRAME_RENDER_ONLY_EFFECTS = new Set(["color.lut"]);
+
 export function needsFrameRender(project: Project): boolean {
   for (const track of project.tracks) {
     if (track.transitions?.length) return true;
@@ -363,6 +390,7 @@ export function needsFrameRender(project: Project): boolean {
       if (clip.transitions && (clip.transitions.in || clip.transitions.out)) return true;
       if ((clip.kind === "video" || clip.kind === "audio") && clip.timeRemap) return true;
       if (clip.masks?.length) return true;
+      if (clip.effects.some((e) => e.enabled && FRAME_RENDER_ONLY_EFFECTS.has(e.type))) return true;
     }
   }
   const hasMaskedElement = (els: { mask?: unknown; kind?: string; elements?: unknown[] }[]): boolean =>

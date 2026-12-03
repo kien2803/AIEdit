@@ -1,7 +1,8 @@
-import type { Clip, Project, Transform } from "@aiedit/core";
+import type { Clip, EffectInstance, LutData, Project, Transform } from "@aiedit/core";
 import { sample, ticks } from "@aiedit/core";
 import type { TimeTicks } from "@aiedit/core";
 import { uniformsFor, type EffectUniforms } from "./effects.js";
+import { lutAtlasPixels } from "./lut.js";
 import type { MediaHandle } from "./mediaPool.js";
 
 const VERT = `#version 300 es
@@ -30,19 +31,96 @@ uniform float uVignette;
 uniform vec4 uCrop;      // edge fractions: left, top, right, bottom
 uniform sampler2D uMask; // drawn-quad alpha mask (r channel = keep)
 uniform float uHasMask;
+// color v2 (M4)
+uniform float uShadows;
+uniform float uMidtones;
+uniform float uHighlights;
+uniform float uTintHue;
+uniform float uTintAmt;
+uniform float uHueShift;
+uniform float uSatShift;
+uniform float uLightShift;
+uniform float uSharpen;
+uniform vec2 uTexel;
+uniform float uCurve[8];
+uniform float uCurveOn;
+uniform sampler2D uLut;
+uniform float uLutSize;
+uniform float uLutStrength;
 out vec4 frag;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+mat3 hueRot(float a) {
+  vec3 k = vec3(0.57735);
+  float c = cos(a), s = sin(a);
+  vec3 kk = k * k * (1.0 - c);
+  return mat3(
+    kk.x + c,       kk.y + k.z * s, kk.z - k.y * s,
+    kk.x - k.z * s, kk.y + c,       kk.z + k.x * s,
+    kk.x + k.y * s, kk.y - k.x * s, kk.z + c);
+}
+
+float evalCurve(float v) {
+  float x = clamp(v, 0.0, 1.0) * 7.0;
+  float f = x - floor(x);
+  int i = int(min(floor(x), 6.0));
+  return mix(uCurve[i], uCurve[i + 1], f);
+}
+
+vec3 lutSample(vec3 c) {
+  float n = uLutSize;
+  float b = clamp(c.b, 0.0, 1.0) * (n - 1.0);
+  float b0 = floor(b);
+  float f = b - b0;
+  float r = clamp(c.r, 0.0, 1.0) * (n - 1.0);
+  float g = clamp(c.g, 0.0, 1.0) * (n - 1.0);
+  vec2 t0 = vec2((b0 * n + r + 0.5) / (n * n), (g + 0.5) / n);
+  vec2 t1 = vec2((min(b0 + 1.0, n - 1.0) * n + r + 0.5) / (n * n), (g + 0.5) / n);
+  return mix(texture(uLut, t0).rgb, texture(uLut, t1).rgb, f);
+}
+
 void main() {
   vec2 uv = vec2(
     uCrop.x + vUV.x * (1.0 - uCrop.x - uCrop.z),
     uCrop.y + vUV.y * (1.0 - uCrop.y - uCrop.w));
   vec4 c = texture(uTex, uv);
   float keep = mix(1.0, texture(uMask, vUV).r, uHasMask);
-  vec3 rgb = c.rgb * exp2(uExposure);
+  vec3 rgb = c.rgb;
+  if (uSharpen > 0.001) {
+    vec3 nb = texture(uTex, uv + vec2(0.0, -uTexel.y)).rgb
+            + texture(uTex, uv + vec2(0.0, uTexel.y)).rgb
+            + texture(uTex, uv + vec2(-uTexel.x, 0.0)).rgb
+            + texture(uTex, uv + vec2(uTexel.x, 0.0)).rgb;
+    rgb += uSharpen * (rgb * 5.0 - nb);
+  }
+  rgb = rgb * exp2(uExposure);
   rgb = (rgb - 0.5) * uContrast + 0.5;
-  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  float luma = dot(rgb, LUMA);
   rgb = mix(vec3(luma), rgb, uSaturation);
   rgb += vec3(uTemperature * 0.1, 0.0, -uTemperature * 0.1);
   rgb = mix(rgb, vec3(luma), uGrayscale);
+  // three-way tonal offsets (color.wheels)
+  float wSh = 1.0 - smoothstep(0.0, 0.5, luma);
+  float wHi = smoothstep(0.5, 1.0, luma);
+  float wMid = max(0.0, 1.0 - wSh - wHi);
+  rgb += (wSh * uShadows + wMid * uMidtones + wHi * uHighlights) * 0.5;
+  // 8-point luma curve
+  if (uCurveOn > 0.5) {
+    float nl = evalCurve(clamp(luma, 0.0, 1.0));
+    rgb *= nl / max(luma, 1.0 / 255.0);
+  }
+  // HSL
+  if (uHueShift != 0.0) rgb = hueRot(uHueShift) * rgb;
+  if (uSatShift != 0.0) {
+    float l2 = dot(rgb, LUMA);
+    rgb = mix(vec3(l2), rgb, 1.0 + uSatShift);
+  }
+  rgb += uLightShift * rgb * (1.0 - rgb);
+  // tint = blended hue rotation
+  if (uTintAmt > 0.001) rgb = mix(rgb, hueRot(uTintHue) * rgb, uTintAmt);
+  // LUT is applied last — it IS the grade
+  if (uLutStrength > 0.001) rgb = mix(rgb, lutSample(rgb), uLutStrength);
   float d = distance(vUV, vec2(0.5));
   rgb *= 1.0 - uVignette * smoothstep(0.35, 0.75, d);
   frag = vec4(clamp(rgb, 0.0, 1.0), c.a * uOpacity * keep);
@@ -89,7 +167,10 @@ export class Compositor {
   private W: number;
   private H: number;
   private uModel: WebGLUniformLocation;
+  private uCurveLoc: WebGLUniformLocation | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null>;
+  /** LUT atlas textures keyed by effect id; rebuilt when effect object identity changes. */
+  private lutTex = new Map<string, { tex: WebGLTexture; ref: EffectInstance }>();
 
   constructor(private canvas: HTMLCanvasElement, project: Project) {
     this.W = project.settings.width;
@@ -125,9 +206,16 @@ export class Compositor {
 
     this.uModel = gl.getUniformLocation(prog, "uModel")!;
     this.uniforms = {};
-    for (const n of ["uTex", "uOpacity", "uExposure", "uContrast", "uSaturation", "uTemperature", "uGrayscale", "uVignette", "uCrop", "uMask", "uHasMask"]) {
+    for (const n of [
+      "uTex", "uOpacity", "uExposure", "uContrast", "uSaturation", "uTemperature", "uGrayscale",
+      "uVignette", "uCrop", "uMask", "uHasMask",
+      "uShadows", "uMidtones", "uHighlights", "uTintHue", "uTintAmt",
+      "uHueShift", "uSatShift", "uLightShift", "uSharpen", "uTexel", "uCurveOn",
+      "uLut", "uLutSize", "uLutStrength",
+    ]) {
       this.uniforms[n] = gl.getUniformLocation(prog, n);
     }
+    this.uCurveLoc = gl.getUniformLocation(prog, "uCurve[0]") ?? gl.getUniformLocation(prog, "uCurve");
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     // offscreen target for the post-process (adjustment) pass
@@ -175,14 +263,9 @@ export class Compositor {
     gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
     gl.uniform1i(this.u("uTex"), 0);
     gl.uniform1f(this.u("uOpacity"), 1);
-    gl.uniform1f(this.u("uExposure"), post.exposure);
-    gl.uniform1f(this.u("uContrast"), post.contrast);
-    gl.uniform1f(this.u("uSaturation"), post.saturation);
-    gl.uniform1f(this.u("uTemperature"), post.temperature);
-    gl.uniform1f(this.u("uGrayscale"), post.grayscale);
-    gl.uniform1f(this.u("uVignette"), post.vignette);
     gl.uniform4f(this.u("uCrop"), 0, 0, 0, 0);
     gl.uniform1f(this.u("uHasMask"), 0);
+    this.applyFx(post, this.canvas.width || 1, this.canvas.height || 1);
     const identity = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     gl.uniformMatrix3fv(this.uModel, false, identity);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -208,6 +291,59 @@ export class Compositor {
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  /** Push the shared effect-uniform block; srcW/srcH give the texel size for sharpen. */
+  private applyFx(fx: EffectUniforms, srcW: number, srcH: number): void {
+    const gl = this.gl;
+    gl.uniform1f(this.u("uExposure"), fx.exposure);
+    gl.uniform1f(this.u("uContrast"), fx.contrast);
+    gl.uniform1f(this.u("uSaturation"), fx.saturation);
+    gl.uniform1f(this.u("uTemperature"), fx.temperature);
+    gl.uniform1f(this.u("uGrayscale"), fx.grayscale);
+    gl.uniform1f(this.u("uVignette"), fx.vignette);
+    gl.uniform1f(this.u("uShadows"), fx.shadows);
+    gl.uniform1f(this.u("uMidtones"), fx.midtones);
+    gl.uniform1f(this.u("uHighlights"), fx.highlights);
+    gl.uniform1f(this.u("uTintHue"), fx.tintHue);
+    gl.uniform1f(this.u("uTintAmt"), fx.tintAmt);
+    gl.uniform1f(this.u("uHueShift"), fx.hueShift);
+    gl.uniform1f(this.u("uSatShift"), fx.satShift);
+    gl.uniform1f(this.u("uLightShift"), fx.lightShift);
+    gl.uniform1f(this.u("uSharpen"), fx.sharpen);
+    gl.uniform2f(this.u("uTexel"), 1 / Math.max(1, srcW), 1 / Math.max(1, srcH));
+    gl.uniform1fv(this.uCurveLoc, fx.curve);
+    gl.uniform1f(this.u("uCurveOn"), fx.curveOn);
+    // LUT atlas on texture unit 2
+    const lut = fx.lutEffect && fx.lutStrength > 0 ? this.lutTexture(fx.lutEffect) : null;
+    if (lut) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, lut.tex);
+      gl.uniform1i(this.u("uLut"), 2);
+      gl.uniform1f(this.u("uLutSize"), lut.size);
+      gl.uniform1f(this.u("uLutStrength"), fx.lutStrength);
+      gl.activeTexture(gl.TEXTURE0);
+    } else {
+      gl.uniform1f(this.u("uLutStrength"), 0);
+    }
+  }
+
+  private lutTexture(effect: EffectInstance): { tex: WebGLTexture; size: number } | null {
+    const gl = this.gl;
+    const cached = this.lutTex.get(effect.id);
+    if (cached && cached.ref === effect) return { tex: cached.tex, size: (effect.data as LutData).size };
+    const d = effect.data as LutData | undefined;
+    if (!d || d.kind !== "lut" || !d.size || !d.table?.length) return null;
+    const { data, w, h } = lutAtlasPixels(d);
+    const tex = cached?.tex ?? gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.lutTex.set(effect.id, { tex, ref: effect });
+    return { tex, size: d.size };
   }
 
   private textureFor(source: TexImageSource, key: object): WebGLTexture | null {
@@ -279,12 +415,7 @@ export class Compositor {
     const tr: Transform = sample(clip.transform, t - clip.start);
     const fx: EffectUniforms = uniformsFor(clip.effects);
     gl.uniform1f(this.u("uOpacity"), tr.opacity * opacityMul * (clip.enabled ? 1 : 0));
-    gl.uniform1f(this.u("uExposure"), fx.exposure);
-    gl.uniform1f(this.u("uContrast"), fx.contrast);
-    gl.uniform1f(this.u("uSaturation"), fx.saturation);
-    gl.uniform1f(this.u("uTemperature"), fx.temperature);
-    gl.uniform1f(this.u("uGrayscale"), fx.grayscale);
-    gl.uniform1f(this.u("uVignette"), fx.vignette);
+    this.applyFx(fx, srcW, srcH);
 
     // source crop: remap texture UVs into the kept region; fit math uses
     // the cropped source size

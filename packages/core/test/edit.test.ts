@@ -245,6 +245,29 @@ describe("masks via clip.set / element.set (M3)", () => {
   });
 });
 
+describe("effect.setData (M4)", () => {
+  it("sets and clears an effect payload; inverse restores", () => {
+    const { p, trackId } = fixture();
+    const base = applyOps(p, [
+      { type: "clip.add", trackId, clip: makeVideoClip({ id: "v", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(10) }) },
+      { type: "effect.add", clipId: "v", effect: { id: "fx1", type: "color.lut", params: { strength: 1 }, enabled: true } },
+    ]).next;
+    const lut = { kind: "lut", size: 2, table: new Array(24).fill(0.5) };
+    const { next, inverse } = applyOps(base, [
+      { type: "effect.setData", clipId: "v", effectId: "fx1", data: lut },
+    ]);
+    const e = media("v", next).effects[0]!;
+    expect((e.data as { size: number }).size).toBe(2);
+    const back = applyOps(next, inverse).next;
+    expect(media("v", back).effects[0]!.data).toBeUndefined();
+    // clearing is a no-op-safe op
+    const { next: cleared } = applyOps(next, [
+      { type: "effect.setData", clipId: "v", effectId: "fx1", data: undefined },
+    ]);
+    expect(media("v", cleared).effects[0]!.data).toBeUndefined();
+  });
+});
+
 describe("linked clips", () => {
   it("link/unlink roundtrip via ops and expandLinked gathers partners", () => {
     const p = createProject();
