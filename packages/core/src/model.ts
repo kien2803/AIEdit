@@ -144,7 +144,15 @@ interface ClipBase {
   panTrack?: Keyframed<number>;
   /** Per-clip audio processing chain (media clips only). */
   audioFx?: AudioFx;
+  /** Porter-Duff-ish compositing over the tracks below (M7). */
+  blend?: BlendMode;
+  /** Motion blur shutter fraction 0..1 — subframe-samples the transform. */
+  motionBlur?: number;
 }
+
+/** Compositor-supported blend modes (blendFunc/blendEquation expressible). */
+export type BlendMode = "normal" | "add" | "screen" | "multiply" | "lighten" | "darken";
+export const BLEND_MODES: BlendMode[] = ["normal", "add", "screen", "multiply", "lighten", "darken"];
 
 /** Per-clip audio processing — maps to WebAudio nodes in preview, ffmpeg filters in export. */
 export interface AudioFx {
@@ -362,7 +370,8 @@ export type SceneElement =
   | SceneTextElement
   | FootageElement
   | GroupElement
-  | EmitterElement;
+  | EmitterElement
+  | CameraElement;
 
 interface ElementBase {
   id: string;
@@ -374,6 +383,10 @@ interface ElementBase {
   enabled: boolean;
   /** Alpha mask in scene-space fractions (0..1 of the scene frame). */
   mask?: Mask;
+  /** Canvas2D composite mode for this element (M7). */
+  blend?: BlendMode;
+  /** Declarative effects mapped to ctx.filter where expressible (M7). */
+  effects?: EffectInstance[];
 }
 
 export interface ShapeElement extends ElementBase {
@@ -415,6 +428,16 @@ export interface GroupElement extends ElementBase {
 export interface EmitterElement extends ElementBase {
   kind: "emitter";
   particle: ParticleSpec;
+}
+
+/**
+ * Virtual camera (M7): the first active camera in a scene frames the whole
+ * scene render — inverse transform applied to scene space. It draws nothing.
+ */
+export interface CameraElement extends ElementBase {
+  kind: "camera";
+  /** Zoom multiplier (1 = scene frame); combines with transform.scaleX. */
+  zoom: number;
 }
 
 export interface ParticleSpec {

@@ -1,7 +1,36 @@
-import type { Project, Scene, SceneElement, TimeTicks } from "@aiedit/core";
+import type { EffectInstance, Project, Scene, SceneElement, TimeTicks } from "@aiedit/core";
 import { sample, ticks, sourceTimeAt } from "@aiedit/core";
 import type { FootageElement } from "@aiedit/core";
 import { rasterizeMask } from "./mask.js";
+import { uniformsFor } from "./effects.js";
+
+/** BlendMode → Canvas2D globalCompositeOperation (M7). */
+const CANVAS_BLEND: Record<string, GlobalCompositeOperation> = {
+  normal: "source-over",
+  add: "lighter",
+  screen: "screen",
+  multiply: "multiply",
+  lighten: "lighten",
+  darken: "darken",
+};
+
+/**
+ * Element effects → ctx.filter (M7). Only CSS-filter-expressible params map;
+ * wheels/curves/LUT/chroma/sharpen/vignette are compositor-only and ignored.
+ */
+function cssFilterFor(effects: EffectInstance[]): string {
+  const u = uniformsFor(effects);
+  const parts: string[] = [];
+  if (u.exposure !== 0) parts.push(`brightness(${Math.pow(2, u.exposure).toFixed(3)})`);
+  if (u.contrast !== 1) parts.push(`contrast(${u.contrast.toFixed(3)})`);
+  if (u.saturation !== 1) parts.push(`saturate(${u.saturation.toFixed(3)})`);
+  if (u.grayscale) parts.push(`grayscale(${u.grayscale.toFixed(3)})`);
+  if (u.blurPx) parts.push(`blur(${u.blurPx.toFixed(1)}px)`);
+  if (u.hueShift) parts.push(`hue-rotate(${((u.hueShift * 180) / Math.PI).toFixed(1)}deg)`);
+  if (u.satShift) parts.push(`saturate(${(1 + u.satShift).toFixed(3)})`);
+  if (u.lightShift) parts.push(`brightness(${(1 + u.lightShift).toFixed(3)})`);
+  return parts.join(" ") || "none";
+}
 
 /**
  * 2D scene renderer (Canvas2D → texture). The SceneRenderer interface is what
@@ -30,6 +59,18 @@ export class CanvasSceneRenderer implements SceneRenderer {
     const W = project.settings.width, H = project.settings.height;
     ctx2d.save();
     ctx2d.translate(W / 2, H / 2); // element transforms are center-origin
+    // Virtual camera (M7): first active camera frames the whole scene —
+    // apply its inverse (un-zoom, un-rotate, un-translate) to scene space.
+    const cam = scene.elements.find(
+      (e) => e.kind === "camera" && e.enabled && t >= e.start && t < e.end,
+    );
+    if (cam && cam.kind === "camera") {
+      const ct = sample(cam.transform, t - cam.start);
+      const z = Math.max(0.01, cam.zoom * ct.scaleX);
+      ctx2d.scale(1 / z, 1 / z);
+      ctx2d.rotate(-ct.rotation);
+      ctx2d.translate(-ct.x, -ct.y);
+    }
     for (const el of scene.elements) {
       this.renderElement(el, t, ctx2d, ctx);
     }
@@ -63,6 +104,9 @@ export class CanvasSceneRenderer implements SceneRenderer {
     out.rotate(tr.rotation);
     out.scale(tr.scaleX, tr.scaleY);
     out.globalAlpha *= Math.max(0, Math.min(1, tr.opacity));
+    // per-element blend + effects (M7)
+    if (el.blend) out.globalCompositeOperation = CANVAS_BLEND[el.blend] ?? "source-over";
+    if (el.effects?.length) out.filter = cssFilterFor(el.effects);
 
     switch (el.kind) {
       case "shape": {
@@ -152,6 +196,7 @@ export class CanvasSceneRenderer implements SceneRenderer {
         this.renderParticles(el, local, out);
         break;
       }
+      case "camera": break; // frames the scene; draws nothing itself
     }
     out.restore();
 

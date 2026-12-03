@@ -45,7 +45,7 @@ export class PreviewPlayer {
     this.pool.syncAssets(p.assets);
     // canvas format can change via project.set (agent reframe, template) —
     // the compositor's fit math keys off W/H, keep it in sync
-    this.compositor.setFormat(p.settings.width, p.settings.height);
+    this.compositor.setFormat(p.settings.width, p.settings.height, p);
     this.project = p;
     this.version++;
     this.clearFrameCache();

@@ -292,6 +292,14 @@ function eqParams(effects: { enabled: boolean; type: string; params: Record<stri
     } else if (e.type === "fx.sharpen") {
       const amt = e.params["amount"] ?? 0;
       if (amt > 0) parts.push(`unsharp=5:5:${(amt * 2).toFixed(2)}`);
+    } else if (e.type === "fx.chroma") {
+      // full-saturation key color at the chosen hue → chromakey filter
+      const hue = ((e.params["hue"] ?? 120) % 360) / 60;
+      const x = 1 - Math.abs((hue % 2) - 1);
+      const [r, g, b] = hue < 1 ? [1, x, 0] : hue < 2 ? [x, 1, 0] : hue < 3 ? [0, 1, x]
+        : hue < 4 ? [0, x, 1] : hue < 5 ? [x, 0, 1] : [1, 0, x];
+      const hex = [r, g, b].map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
+      parts.push(`chromakey=0x${hex}:${(e.params["similarity"] ?? 0.4).toFixed(3)}:${(e.params["softness"] ?? 0.1).toFixed(3)}`);
     }
     // frameRenderOnly types (color.lut) — see needsFrameRender
   }
@@ -457,6 +465,8 @@ export function needsFrameRender(project: Project): boolean {
       if (clip.transitions && (clip.transitions.in || clip.transitions.out)) return true;
       if ((clip.kind === "video" || clip.kind === "audio") && clip.timeRemap) return true;
       if (clip.masks?.length) return true;
+      if (clip.blend && clip.blend !== "normal") return true;
+      if ((clip.motionBlur ?? 0) > 0) return true;
       if (clip.effects.some((e) => e.enabled && FRAME_RENDER_ONLY_EFFECTS.has(e.type))) return true;
     }
   }

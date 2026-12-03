@@ -12,7 +12,7 @@
  * Add a property here; never fork a parallel schema for one consumer.
  */
 
-import { TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "./model.js";
+import { BLEND_MODES, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "./model.js";
 
 export type PropType =
   | "number"
@@ -98,6 +98,8 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
     P({ id: "timeRemap", type: "object", label: "Time remap", default: null, keyframable: false, description: "Keyframed<sourceTicks>; static value = freeze frame" }),
     P({ id: "masks", type: "object", label: "Masks", default: null, keyframable: false, description: "Mask[] in drawn-quad fractions (export = frame render)" }),
     P({ id: "audioFx", type: "object", label: "Audio FX", default: null, keyframable: false, description: "{eqLow/eqMid/eqHigh dB, comp{threshold,ratio,attack,release}, limiter}" }),
+    P({ id: "blend", type: "enum", label: "Blend", default: "normal", options: [...BLEND_MODES], keyframable: false, description: "export = frame render" }),
+    P({ id: "motionBlur", type: "number", label: "Motion blur", default: 0, min: 0, max: 1, step: 0.05, keyframable: false, description: "shutter fraction; export = frame render" }),
   ],
 
   /* Mask geometry (normalized 0..1 in the drawn quad / scene frame). */
@@ -192,6 +194,11 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
   ],
   "effect.fx.sharpen": [
     P({ id: "amount", type: "number", label: "Amount", default: 0.3, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),
+  ],
+  "effect.fx.chroma": [
+    P({ id: "hue", type: "number", label: "Key hue", default: 120, min: 0, max: 360, step: 1, unit: "°", keyframable: false }),
+    P({ id: "similarity", type: "number", label: "Similarity", default: 0.4, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),
+    P({ id: "softness", type: "number", label: "Softness", default: 0.1, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),
   ],
   "effect.color.lut": [
     P({ id: "strength", type: "number", label: "Strength", default: 1, min: 0, max: 1, step: 0.01, keyframable: false, rules: ["unitInterval"] }),

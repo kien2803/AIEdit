@@ -4,7 +4,7 @@ import type {
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
   TextStyle, Track, TrackId, TrackTransition, Transform, VideoClip,
 } from "./model.js";
-import { DEFAULT_TRANSFORM, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "./model.js";
+import { BLEND_MODES, DEFAULT_TRANSFORM, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "./model.js";
 import type { TimeTicks } from "./time.js";
 import { clipEnd, findClip, findTrack, sourceTimeAt } from "./query.js";
 import { removeKey, setKey, staticOf, toKeyframed } from "./anim.js";
@@ -84,6 +84,12 @@ export interface ElementPatch {
   color?: string;
   /** Scene-space mask on the element; null clears. */
   mask?: Mask | null;
+  /** Element composite mode (M7); null clears. */
+  blend?: SceneElement["blend"] | null;
+  /** Element-level effect chain (M7); null clears. */
+  effects?: EffectInstance[] | null;
+  /** Camera element zoom (M7). */
+  zoom?: number;
 }
 
 export interface ClipPatch {
@@ -116,6 +122,10 @@ export interface ClipPatch {
   masks?: Mask[];
   /** Per-clip audio chain (media clips only); null clears. */
   audioFx?: Clip["audioFx"] | null;
+  /** Blend mode over tracks below (M7); null clears (export = frame-render). */
+  blend?: Clip["blend"] | null;
+  /** Motion blur shutter fraction 0..1 (M7); null clears. */
+  motionBlur?: number | null;
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -277,6 +287,13 @@ function assertValid(p: Project, op: Op): void {
       if (op.patch.audioFx !== undefined && op.patch.audioFx !== null && !isMediaClip(c)) {
         throw new Error("clip.set: audioFx only applies to media clips");
       }
+      if (op.patch.motionBlur !== undefined && op.patch.motionBlur !== null
+        && (op.patch.motionBlur < 0 || op.patch.motionBlur > 1)) {
+        throw new Error("clip.set: motionBlur must be 0..1");
+      }
+      if (op.patch.blend !== undefined && op.patch.blend !== null && !BLEND_MODES.includes(op.patch.blend)) {
+        throw new Error(`clip.set: unknown blend mode ${op.patch.blend}`);
+      }
       break;
     }
     case "key.set": {
@@ -303,6 +320,9 @@ function assertValid(p: Project, op: Op): void {
       if (op.patch.mask !== undefined && op.patch.mask !== null) {
         const bad = validateMask(op.patch.mask);
         if (bad) throw new Error(`element.set: ${bad}`);
+      }
+      if (op.patch.blend !== undefined && op.patch.blend !== null && !BLEND_MODES.includes(op.patch.blend)) {
+        throw new Error(`element.set: unknown blend mode ${op.patch.blend}`);
       }
       break;
     }
@@ -464,6 +484,15 @@ function applyOne(d: Draft<Project>, op: Op): void {
           if (p.mask === null) delete el.mask;
           else el.mask = p.mask as Draft<Mask>;
         }
+        if (p.blend !== undefined) {
+          if (p.blend === null) delete el.blend;
+          else el.blend = p.blend;
+        }
+        if (p.effects !== undefined) {
+          if (p.effects === null) delete el.effects;
+          else el.effects = p.effects as Draft<EffectInstance[]>;
+        }
+        if (el.kind === "camera" && p.zoom !== undefined) el.zoom = p.zoom;
         if (el.kind === "shape" && p.fill !== undefined) el.fill = p.fill;
         if (el.kind === "text") {
           if (p.content !== undefined) el.content = p.content;
@@ -572,6 +601,14 @@ function applyOne(d: Draft<Project>, op: Op): void {
       if (p.flipH !== undefined) c.flipH = p.flipH;
       if (p.flipV !== undefined) c.flipV = p.flipV;
       if (p.masks !== undefined) c.masks = p.masks as Draft<Mask[]>;
+      if (p.blend !== undefined) {
+        if (p.blend === null) delete c.blend;
+        else c.blend = p.blend;
+      }
+      if (p.motionBlur !== undefined) {
+        if (p.motionBlur === null) delete c.motionBlur;
+        else c.motionBlur = p.motionBlur;
+      }
       if (isMediaClip(c)) {
         if (p.gain !== undefined) c.gain = p.gain;
         if (p.fadeIn !== undefined) c.fadeIn = p.fadeIn;

@@ -46,6 +46,11 @@ export interface EffectUniforms {
   lutStrength: number;
   /** Effect instance carrying the active LUT (kept for atlas building). */
   lutEffect?: EffectInstance;
+  // --- chroma key (M7) ---
+  chromaOn: number;
+  chromaH: number;     // key hue 0..1
+  chromaTol: number;   // similarity threshold on the key score
+  chromaSoft: number;  // edge softness
 }
 
 const LINEAR_CURVE = [0, 1 / 7, 2 / 7, 3 / 7, 4 / 7, 5 / 7, 6 / 7, 1];
@@ -70,6 +75,10 @@ export const NEUTRAL_UNIFORMS: EffectUniforms = {
   curve: LINEAR_CURVE,
   curveOn: 0,
   lutStrength: 0,
+  chromaOn: 0,
+  chromaH: 1 / 3, // green
+  chromaTol: 0.4,
+  chromaSoft: 0.1,
 };
 
 export const EFFECT_REGISTRY: Record<string, EffectSpec> = {
@@ -134,6 +143,17 @@ export const EFFECT_REGISTRY: Record<string, EffectSpec> = {
     label: "Sharpen",
     defaults: { amount: 0.3 },
     toUniforms: (p) => ({ sharpen: p["amount"] ?? 0 }),
+  },
+  "fx.chroma": {
+    type: "fx.chroma",
+    label: "Chroma key",
+    defaults: { hue: 120, similarity: 0.4, softness: 0.1 },
+    toUniforms: (p) => ({
+      chromaOn: 1,
+      chromaH: ((p["hue"] ?? 120) % 360) / 360,
+      chromaTol: p["similarity"] ?? 0.4,
+      chromaSoft: p["softness"] ?? 0.1,
+    }),
   },
   "color.lut": {
     type: "color.lut",

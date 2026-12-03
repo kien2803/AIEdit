@@ -47,9 +47,30 @@ uniform float uCurveOn;
 uniform sampler2D uLut;
 uniform float uLutSize;
 uniform float uLutStrength;
+// chroma key (M7): key hue (0..1), similarity threshold, edge softness
+uniform float uChromaOn;
+uniform float uChromaH;
+uniform float uChromaTol;
+uniform float uChromaSoft;
 out vec4 frag;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// hue (0..1) + saturation for chroma keying
+vec2 rgb2hs(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float d = mx - mn;
+  float h = 0.0;
+  if (d > 1e-5) {
+    if (mx == c.r) h = mod((c.g - c.b) / d, 6.0);
+    else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+    else h = (c.r - c.g) / d + 4.0;
+    h /= 6.0;
+  }
+  float s = mx > 1e-5 ? d / mx : 0.0;
+  return vec2(h, s);
+}
 
 mat3 hueRot(float a) {
   vec3 k = vec3(0.57735);
@@ -86,6 +107,14 @@ void main() {
     uCrop.y + vUV.y * (1.0 - uCrop.y - uCrop.w));
   vec4 c = texture(uTex, uv);
   float keep = mix(1.0, texture(uMask, vUV).r, uHasMask);
+  // chroma key acts on the source pixel before grading
+  if (uChromaOn > 0.5) {
+    vec2 hs = rgb2hs(c.rgb);
+    float dh = abs(hs.x - uChromaH);
+    dh = min(dh, 1.0 - dh);
+    float score = max(0.0, 1.0 - dh * 4.0) * clamp(hs.y / 0.5, 0.0, 1.0);
+    keep *= 1.0 - smoothstep(uChromaTol - uChromaSoft, uChromaTol + uChromaSoft, score);
+  }
   vec3 rgb = c.rgb;
   if (uSharpen > 0.001) {
     vec3 nb = texture(uTex, uv + vec2(0.0, -uTexel.y)).rgb
@@ -172,7 +201,7 @@ export class Compositor {
   /** LUT atlas textures keyed by effect id; rebuilt when effect object identity changes. */
   private lutTex = new Map<string, { tex: WebGLTexture; ref: EffectInstance }>();
 
-  constructor(private canvas: HTMLCanvasElement, project: Project) {
+  constructor(private canvas: HTMLCanvasElement, private project: Project) {
     this.W = project.settings.width;
     this.H = project.settings.height;
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true });
@@ -212,6 +241,7 @@ export class Compositor {
       "uShadows", "uMidtones", "uHighlights", "uTintHue", "uTintAmt",
       "uHueShift", "uSatShift", "uLightShift", "uSharpen", "uTexel", "uCurveOn",
       "uLut", "uLutSize", "uLutStrength",
+      "uChromaOn", "uChromaH", "uChromaTol", "uChromaSoft",
     ]) {
       this.uniforms[n] = gl.getUniformLocation(prog, n);
     }
@@ -233,8 +263,9 @@ export class Compositor {
   /** Backing canvas — exposed read-only for frame capture (e.g. vision review). */
   get element(): HTMLCanvasElement { return this.canvas; }
 
-  /** Project format changed (project.set) — keep W/H in sync or all fit math is wrong. */
-  setFormat(width: number, height: number): void {
+  /** Project format changed (project.set) — keep W/H (+ fps ref) in sync or fit/motion-blur math is wrong. */
+  setFormat(width: number, height: number, project?: Project): void {
+    if (project) this.project = project;
     if (width === this.W && height === this.H) return;
     this.W = width;
     this.H = height;
@@ -338,6 +369,10 @@ export class Compositor {
     gl.uniform2f(this.u("uTexel"), 1 / Math.max(1, srcW), 1 / Math.max(1, srcH));
     gl.uniform1fv(this.uCurveLoc, fx.curve);
     gl.uniform1f(this.u("uCurveOn"), fx.curveOn);
+    gl.uniform1f(this.u("uChromaOn"), fx.chromaOn);
+    gl.uniform1f(this.u("uChromaH"), fx.chromaH);
+    gl.uniform1f(this.u("uChromaTol"), fx.chromaTol);
+    gl.uniform1f(this.u("uChromaSoft"), fx.chromaSoft);
     // LUT atlas on texture unit 2
     const lut = fx.lutEffect && fx.lutStrength > 0 ? this.lutTexture(fx.lutEffect) : null;
     if (lut) {
@@ -436,9 +471,7 @@ export class Compositor {
       gl.scissor(Math.round(sx), Math.round(sy), Math.round(s.w * (this.canvas.width / this.W)), Math.round(sh));
     }
 
-    const tr: Transform = sample(clip.transform, t - clip.start);
     const fx: EffectUniforms = uniformsFor(clip.effects);
-    gl.uniform1f(this.u("uOpacity"), tr.opacity * opacityMul * (clip.enabled ? 1 : 0));
     this.applyFx(fx, srcW, srcH);
 
     // source crop: remap texture UVs into the kept region; fit math uses
@@ -452,23 +485,53 @@ export class Compositor {
     // contain-fit (letterbox) or cover-fit (crop overflow) into project frame
     const cover = "fit" in clip && clip.fit === "cover";
     const fit = cover ? Math.max(this.W / effW, this.H / effH) : Math.min(this.W / effW, this.H / effH);
-    const w = effW * fit * tr.scaleX;
-    const h = effH * fit * tr.scaleY;
-    // model: scale to NDC, rotate, translate (project px -> NDC)
-    // flip = mirrored clip-local scale
-    const cos = Math.cos(tr.rotation), sin = Math.sin(tr.rotation);
-    const sx = (w / 2) / (this.W / 2) * (clip.flipH ? -1 : 1);
-    const sy = (h / 2) / (this.H / 2) * (clip.flipV ? -1 : 1);
-    const tx = (tr.x + (drawFx?.offsetX ?? 0)) / (this.W / 2);
-    const ty = -tr.y / (this.H / 2); // y down in project space
-    // column-major mat3 for WebGL
-    const m = new Float32Array([
-      sx * cos, sx * sin, 0,
-      -sy * sin, sy * cos, 0,
-      tx, ty, 1,
-    ]);
-    gl.uniformMatrix3fv(this.uModel, false, m);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    const en = clip.enabled ? 1 : 0;
+
+    this.setBlend("blend" in clip ? clip.blend : undefined);
+
+    // Motion blur (M7): shutter fraction spreads N subframe transform
+    // samples across the frame interval; each draws at 1/N opacity.
+    const shutter = Math.max(0, Math.min(1, clip.motionBlur ?? 0));
+    const N = shutter > 0.01 ? 4 : 1;
+    const frameTicks = Math.round((90_000 * this.project.settings.fps.den) / this.project.settings.fps.num);
+    const local = t - clip.start;
+    for (let i = 0; i < N; i++) {
+      const sub = N > 1 ? local + Math.round(((i / (N - 1)) - 0.5) * shutter * frameTicks) : local;
+      const tr: Transform = sample(clip.transform, sub);
+      gl.uniform1f(this.u("uOpacity"), (tr.opacity * opacityMul * en) / N);
+
+      const w = effW * fit * tr.scaleX;
+      const h = effH * fit * tr.scaleY;
+      // model: scale to NDC, rotate, translate (project px -> NDC)
+      // flip = mirrored clip-local scale
+      const cos = Math.cos(tr.rotation), sin = Math.sin(tr.rotation);
+      const sx = (w / 2) / (this.W / 2) * (clip.flipH ? -1 : 1);
+      const sy = (h / 2) / (this.H / 2) * (clip.flipV ? -1 : 1);
+      const tx = (tr.x + (drawFx?.offsetX ?? 0)) / (this.W / 2);
+      const ty = -tr.y / (this.H / 2); // y down in project space
+      // column-major mat3 for WebGL
+      const m = new Float32Array([
+        sx * cos, sx * sin, 0,
+        -sy * sin, sy * cos, 0,
+        tx, ty, 1,
+      ]);
+      gl.uniformMatrix3fv(this.uModel, false, m);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    this.setBlend();
     if (drawFx?.scissor) gl.disable(gl.SCISSOR_TEST);
+  }
+
+  /** Blend mode over tracks below (M7); default = normal src-over. */
+  private setBlend(mode?: string): void {
+    const gl = this.gl;
+    switch (mode) {
+      case "add": gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); break;
+      case "screen": gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR); break;
+      case "multiply": gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA); break;
+      case "lighten": gl.blendEquation(gl.MAX); gl.blendFunc(gl.ONE, gl.ONE); break;
+      case "darken": gl.blendEquation(gl.MIN); gl.blendFunc(gl.ONE, gl.ONE); break;
+      default: gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
   }
 }

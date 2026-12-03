@@ -393,3 +393,53 @@ describe("proxy media swap (M6)", () => {
     expect(restored.assets.asset1!.proxyUrl ?? undefined).toBeUndefined();
   });
 });
+
+describe("blend modes + motion blur (M7)", () => {
+  it("clip.set blend/motionBlur apply, clear, and validate", () => {
+    const { p, trackId } = fixture();
+    const base = applyOps(p, [
+      { type: "clip.add", trackId, clip: makeVideoClip({ id: "v1", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(5) }) },
+    ]).next;
+    const { next } = applyOps(base, [
+      { type: "clip.set", clipId: "v1", patch: { blend: "screen", motionBlur: 0.5 } },
+    ]);
+    const c = findClip(next, "v1")!.clip;
+    expect(c.blend).toBe("screen");
+    expect(c.motionBlur).toBe(0.5);
+    const { next: n2 } = applyOps(next, [
+      { type: "clip.set", clipId: "v1", patch: { blend: null, motionBlur: null } },
+    ]);
+    expect(findClip(n2, "v1")!.clip.blend).toBeUndefined();
+    expect(findClip(n2, "v1")!.clip.motionBlur).toBeUndefined();
+    expect(() => applyOps(base, [{ type: "clip.set", clipId: "v1", patch: { blend: "overlay" as never } }])).toThrow();
+    expect(() => applyOps(base, [{ type: "clip.set", clipId: "v1", patch: { motionBlur: 2 } }])).toThrow();
+  });
+
+  it("element.set blend/effects/zoom on camera + shape elements", () => {
+    const p = createProject();
+    const scene = {
+      id: "s1", name: "S", duration: sec(5),
+      elements: [
+        {
+          id: "cam", name: "Cam", kind: "camera", zoom: 1, start: 0, end: sec(5), enabled: true,
+          transform: { static: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+        },
+        {
+          id: "sh", name: "Box", kind: "shape", shape: "rect", fill: "#fff", w: 10, h: 10, start: 0, end: sec(5), enabled: true,
+          transform: { static: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+        },
+      ],
+    } as const;
+    const { next } = applyOps(p, [{ type: "scene.upsert", scene: scene as never }]);
+    const { next: n2 } = applyOps(next, [
+      { type: "element.set", sceneId: "s1", elementId: "cam", patch: { zoom: 2 } },
+      { type: "element.set", sceneId: "s1", elementId: "sh", patch: { blend: "multiply", effects: [{ id: "e1", type: "color.basic", enabled: true, params: { exposure: 1 } }] } },
+    ]);
+    const cam = n2.scenes.s1!.elements[0]!;
+    const sh = n2.scenes.s1!.elements[1]!;
+    expect(cam.kind === "camera" && cam.zoom).toBe(2);
+    expect(sh.blend).toBe("multiply");
+    expect(sh.effects).toHaveLength(1);
+    expect(() => applyOps(n2, [{ type: "element.set", sceneId: "s1", elementId: "sh", patch: { blend: "xor" as never } }])).toThrow();
+  });
+});

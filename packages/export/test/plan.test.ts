@@ -247,3 +247,26 @@ describe("audio engine (M5)", () => {
     expect(fc).toContain("afade=t=in:st=0:d=1");     // incoming fades in
   });
 });
+
+describe("M7 — chroma key + blend/motionBlur routing", () => {
+  it("fx.chroma maps to chromakey filter (green default)", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) }]);
+    (p.tracks[0]!.clips[0] as VideoClip).effects.push(
+      { id: "ck", type: "fx.chroma", enabled: true, params: { hue: 120, similarity: 0.4, softness: 0.1 } },
+    );
+    const fc = buildExportPlan(p).filterComplex;
+    expect(fc).toContain("chromakey=0x00ff00:0.400:0.100");
+  });
+
+  it("non-normal blend forces frame render", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) }]);
+    (p.tracks[0]!.clips[0] as VideoClip).blend = "screen";
+    expect(needsFrameRender(p)).toBe(true);
+  });
+
+  it("motionBlur forces frame render", () => {
+    const p = proj([{ assetId: "a1", start: 0, sourceIn: 0, sourceOut: sec(5) }]);
+    (p.tracks[0]!.clips[0] as VideoClip).motionBlur = 0.5;
+    expect(needsFrameRender(p)).toBe(true);
+  });
+});

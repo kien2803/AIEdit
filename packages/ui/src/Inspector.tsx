@@ -1,6 +1,6 @@
 import React from "react";
 import type { AudioClip, AudioFx, Clip, ClipKeyField, CropRect, Mask, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
-import { clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
+import { BLEND_MODES, clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect, parseCubeLut } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
 import { useEditor } from "./store.js";
@@ -99,6 +99,8 @@ function ClipInspector({ clip }: { clip: Clip }) {
       {clip.kind === "video" && <CropFlipSection clip={clip} />}
 
       {clip.kind !== "audio" && <MaskSection clip={clip} />}
+
+      {clip.kind !== "audio" && <LookSection clip={clip} />}
 
       <TransformSection clip={clip} tr={tr} setTransform={setTransform} />
 
@@ -261,6 +263,29 @@ function AudioSection({ clip }: { clip: VideoClip | AudioClip }) {
         <span>Limiter</span>
         <input type="checkbox" checked={!!fx.limiter} onChange={(e) => setFx({ limiter: e.target.checked })} />
       </label>
+    </div>
+  );
+}
+
+/** Blend mode + motion blur on visual clips (M7); export = frame-render. */
+function LookSection({ clip }: { clip: Clip }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const set = (patch: import("@aiedit/core").ClipPatch) =>
+    dispatch([{ type: "clip.set", clipId: clip.id, patch }], "look");
+  return (
+    <div className="in-sec">
+      <h4>Look</h4>
+      <div className="in-num">
+        <span>Blend</span>
+        <select
+          value={clip.blend ?? "normal"}
+          onChange={(e) => set({ blend: e.target.value === "normal" ? null : e.target.value as Clip["blend"] })}
+        >
+          {BLEND_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      </div>
+      <Slider label="Motion blur" value={clip.motionBlur ?? 0} min={0} max={1} step={0.05}
+        onChange={(v) => set({ motionBlur: v })} />
     </div>
   );
 }
@@ -573,6 +598,18 @@ function SceneSection({ clip }: { clip: SceneClip }) {
         ))}
       </div>
       {selected && <ElementInspector sceneId={sceneId} el={selected} />}
+      {!scene.elements.some((e) => e.kind === "camera") && (
+        <button
+          onClick={() => dispatch([{
+            type: "element.add", sceneId,
+            element: {
+              id: newId("cam"), name: "Camera", kind: "camera",
+              start: 0, end: scene.duration, enabled: true, zoom: 1,
+              transform: { static: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+            } as SceneElement,
+          }], "add camera")}
+        >+ Camera</button>
+      )}
       <SceneParams clip={clip} elements={flat(scene.elements).map(({ el }) => el)} />
     </div>
   );
@@ -648,6 +685,19 @@ function ElementInspector({ sceneId, el }: { sceneId: string; el: SceneElement }
             onChange={(v) => set({ fontSize: v })} />
         </>
       )}
+      {el.kind === "camera" && (
+        <Num label="Zoom" value={el.zoom} step={0.1} min={0.1}
+          onChange={(v) => set({ zoom: v })} />
+      )}
+      <div className="in-num">
+        <span>Blend</span>
+        <select
+          value={el.blend ?? "normal"}
+          onChange={(e) => set({ blend: e.target.value === "normal" ? null : e.target.value as SceneElement["blend"] })}
+        >
+          {BLEND_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      </div>
       <div className="in-num">
         <span>Mask</span>
         <select
