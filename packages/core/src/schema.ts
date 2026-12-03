@@ -96,6 +96,19 @@ export const PROP_TARGETS: Record<PropTargetId, PropSpec[]> = {
     P({ id: "flipV", type: "boolean", label: "Flip V", default: false, keyframable: false }),
     P({ id: "crop", type: "object", label: "Crop", default: null, keyframable: false, description: "{left,top,right,bottom} edge fractions (video only)" }),
     P({ id: "timeRemap", type: "object", label: "Time remap", default: null, keyframable: false, description: "Keyframed<sourceTicks>; static value = freeze frame" }),
+    P({ id: "masks", type: "object", label: "Masks", default: null, keyframable: false, description: "Mask[] in drawn-quad fractions (export = frame render)" }),
+  ],
+
+  /* Mask geometry (normalized 0..1 in the drawn quad / scene frame). */
+  mask: [
+    P({ id: "shape", type: "enum", label: "Shape", default: "rect", options: ["rect", "ellipse", "poly"], keyframable: false }),
+    P({ id: "x", type: "number", label: "Center X", default: 0.5, min: 0, max: 1, step: 0.01, keyframable: true, easable: true }),
+    P({ id: "y", type: "number", label: "Center Y", default: 0.5, min: 0, max: 1, step: 0.01, keyframable: true, easable: true }),
+    P({ id: "w", type: "number", label: "Width", default: 0.5, min: 0, max: 1, step: 0.01, keyframable: true, easable: true }),
+    P({ id: "h", type: "number", label: "Height", default: 0.5, min: 0, max: 1, step: 0.01, keyframable: true, easable: true }),
+    P({ id: "feather", type: "number", label: "Feather", default: 0, min: 0, max: 0.5, step: 0.01, keyframable: true, easable: true, rules: ["nonNegative"] }),
+    P({ id: "expansion", type: "number", label: "Expand", default: 0, min: -0.5, max: 0.5, step: 0.01, keyframable: true, easable: true }),
+    P({ id: "invert", type: "boolean", label: "Invert", default: false, keyframable: false }),
   ],
 
   /* Element active window inside a scene (scene-local ticks). */

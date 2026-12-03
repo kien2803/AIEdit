@@ -1,6 +1,7 @@
 import type { Project, Scene, SceneElement, TimeTicks } from "@aiedit/core";
 import { sample, ticks, sourceTimeAt } from "@aiedit/core";
 import type { FootageElement } from "@aiedit/core";
+import { rasterizeMask } from "./mask.js";
 
 /**
  * 2D scene renderer (Canvas2D → texture). The SceneRenderer interface is what
@@ -53,46 +54,50 @@ export class CanvasSceneRenderer implements SceneRenderer {
       const v = pv(k);
       if (typeof v === "number") tr[k] = v;
     }
-    ctx2d.save();
-    ctx2d.translate(tr.x, tr.y);
-    ctx2d.rotate(tr.rotation);
-    ctx2d.scale(tr.scaleX, tr.scaleY);
-    ctx2d.globalAlpha *= Math.max(0, Math.min(1, tr.opacity));
+    // Masked elements render into a temp buffer, get the mask applied via
+    // destination-in, then composite — the mask never touches siblings.
+    const tmp = el.mask ? this.tempCtxFor(ctx2d.canvas.width, ctx2d.canvas.height) : null;
+    const out = tmp ?? ctx2d;
+    out.save();
+    out.translate(tr.x, tr.y);
+    out.rotate(tr.rotation);
+    out.scale(tr.scaleX, tr.scaleY);
+    out.globalAlpha *= Math.max(0, Math.min(1, tr.opacity));
 
     switch (el.kind) {
       case "shape": {
         const w = num("w", el.w), h = num("h", el.h), r = num("cornerRadius", el.cornerRadius ?? 0);
-        ctx2d.fillStyle = str("fill", el.fill);
+        out.fillStyle = str("fill", el.fill);
         if (el.shape === "rect") {
           if (r > 0) {
-            ctx2d.beginPath();
-            ctx2d.roundRect(-w / 2, -h / 2, w, h, r);
-            ctx2d.fill();
+            out.beginPath();
+            out.roundRect(-w / 2, -h / 2, w, h, r);
+            out.fill();
           } else {
-            ctx2d.fillRect(-w / 2, -h / 2, w, h);
+            out.fillRect(-w / 2, -h / 2, w, h);
           }
         } else {
-          ctx2d.beginPath();
-          ctx2d.ellipse(0, 0, w / 2, h / 2, 0, 0, Math.PI * 2);
-          ctx2d.fill();
+          out.beginPath();
+          out.ellipse(0, 0, w / 2, h / 2, 0, 0, Math.PI * 2);
+          out.fill();
         }
         break;
       }
       case "text": {
         const fontSize = num("fontSize", el.style.fontSize);
         const content = str("content", el.content);
-        ctx2d.fillStyle = str("color", el.style.color);
-        ctx2d.font = `${fontSize}px ${el.style.fontFamily}`;
-        ctx2d.textBaseline = "middle";
+        out.fillStyle = str("color", el.style.color);
+        out.font = `${fontSize}px ${el.style.fontFamily}`;
+        out.textBaseline = "middle";
         if (!el.animators?.length) {
-          ctx2d.textAlign = el.style.align;
-          ctx2d.fillText(content, 0, 0);
+          out.textAlign = el.style.align;
+          out.fillText(content, 0, 0);
         } else {
           // per-char animators: chars fade/slide in over [range0, range1] of element duration
           const chars = [...content];
           const n = chars.length;
-          ctx2d.textAlign = "center";
-          const widths = chars.map((c) => ctx2d.measureText(c).width);
+          out.textAlign = "center";
+          const widths = chars.map((c) => out.measureText(c).width);
           const total = widths.reduce((a, b) => a + b, 0);
           let cx = el.style.align === "center" ? -total / 2 : el.style.align === "right" ? -total : 0;
           const dur = Math.max(1, el.end - el.start);
@@ -112,13 +117,13 @@ export class CanvasSceneRenderer implements SceneRenderer {
               if (an.animate.scaleX !== undefined) sc *= 1 + (an.animate.scaleX - 1) * (1 - p);
             }
             const cw = widths[i]!;
-            ctx2d.save();
-            ctx2d.globalAlpha *= alpha;
-            ctx2d.translate(cx + cw / 2 + dx, dy);
-            ctx2d.rotate(rot);
-            ctx2d.scale(sc, sc);
-            ctx2d.fillText(chars[i]!, 0, 0);
-            ctx2d.restore();
+            out.save();
+            out.globalAlpha *= alpha;
+            out.translate(cx + cw / 2 + dx, dy);
+            out.rotate(rot);
+            out.scale(sc, sc);
+            out.fillText(chars[i]!, 0, 0);
+            out.restore();
             cx += cw;
           }
         }
@@ -135,20 +140,43 @@ export class CanvasSceneRenderer implements SceneRenderer {
           const vh = v instanceof HTMLImageElement ? v.naturalHeight : v.videoHeight || 9;
           const { project } = ctx;
           const fit = Math.min(project.settings.width / vw, project.settings.height / vh);
-          ctx2d.drawImage(v, (-vw * fit) / 2, (-vh * fit) / 2, vw * fit, vh * fit);
+          out.drawImage(v, (-vw * fit) / 2, (-vh * fit) / 2, vw * fit, vh * fit);
         }
         break;
       }
       case "group": {
-        for (const child of el.elements) this.renderElement(child, t, ctx2d, ctx);
+        for (const child of el.elements) this.renderElement(child, t, out, ctx);
         break;
       }
       case "emitter": {
-        this.renderParticles(el, local, ctx2d);
+        this.renderParticles(el, local, out);
         break;
       }
     }
-    ctx2d.restore();
+    out.restore();
+
+    if (tmp && el.mask) {
+      const w = ctx2d.canvas.width, h = ctx2d.canvas.height;
+      tmp.globalCompositeOperation = "destination-in";
+      tmp.drawImage(rasterizeMask(el.mask, w, h, this.maskCanvas ??= document.createElement("canvas")), 0, 0);
+      tmp.globalCompositeOperation = "source-over";
+      ctx2d.drawImage(tmp.canvas, 0, 0);
+    }
+  }
+
+  private tmpCanvas: HTMLCanvasElement | null = null;
+  private tmpCtx: CanvasRenderingContext2D | null = null;
+  private maskCanvas: HTMLCanvasElement | null = null;
+
+  private tempCtxFor(w: number, h: number): CanvasRenderingContext2D {
+    if (!this.tmpCanvas) {
+      this.tmpCanvas = document.createElement("canvas");
+      this.tmpCtx = this.tmpCanvas.getContext("2d")!;
+    }
+    if (this.tmpCanvas.width !== w) this.tmpCanvas.width = w;
+    if (this.tmpCanvas.height !== h) this.tmpCanvas.height = h;
+    this.tmpCtx!.clearRect(0, 0, w, h);
+    return this.tmpCtx!;
   }
 
   /** Deterministic particles: particle i born at i/rate, analytic position. */

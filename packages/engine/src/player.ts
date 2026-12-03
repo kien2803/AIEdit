@@ -7,6 +7,7 @@ import { MediaPool } from "./mediaPool.js";
 import { activeClipsAt, transitionAt } from "./resolve.js";
 import { CanvasSceneRenderer, type SceneRenderContext } from "./sceneRenderer.js";
 import { uniformsFor, NEUTRAL_UNIFORMS } from "./effects.js";
+import { rasterizeMasks } from "./mask.js";
 
 const DRIFT_TOLERANCE_S = 0.08;
 
@@ -23,6 +24,7 @@ export class PreviewPlayer {
   private raf = 0;
   private listeners = new Set<(t: TimeTicks) => void>();
   private textRenderers = new Map<string, { canvas: HTMLCanvasElement; dirtyFor: string }>();
+  private maskCanvases = new Map<string, { canvas: HTMLCanvasElement; dirtyFor: string }>();
   private sceneRenderer = new CanvasSceneRenderer();
 
   constructor(private canvas: HTMLCanvasElement, project: Project) {
@@ -142,10 +144,11 @@ export class PreviewPlayer {
       if (!handle) continue;
       const td = this.transitionDraw(track, clip, t);
       const fade = this.transitionFade(clip, t) * td.opacity;
+      const mask = this.maskCanvasFor(clip);
 
       if (clip.kind === "text") {
         const cnv = this.renderText(clip);
-        this.compositor.drawClip(clip, handle, cnv, cnv.width, cnv.height, t, fade, td.fx);
+        this.compositor.drawClip(clip, handle, cnv, cnv.width, cnv.height, t, fade, td.fx, mask);
       } else if (clip.kind === "scene") {
         const scene = p.scenes[clip.sceneId];
         if (!scene || !handle.canvas) continue;
@@ -153,18 +156,18 @@ export class PreviewPlayer {
         const sceneT = sceneTimeAt(clip, t, scene.duration);
         this.syncSceneFootage(scene, sceneT, clip.id, activeIds);
         this.renderSceneCanvas(handle.canvas, scene, sceneT, clip.params);
-        this.compositor.drawClip(clip, handle, handle.canvas, p.settings.width, p.settings.height, t, fade, td.fx);
+        this.compositor.drawClip(clip, handle, handle.canvas, p.settings.width, p.settings.height, t, fade, td.fx, mask);
       } else if (clip.kind === "video") {
         const el = handle.el;
         if (!el) continue;
         if (el instanceof HTMLImageElement) {
           if (el.complete && el.naturalWidth) {
-            this.compositor.drawClip(clip, handle, el, el.naturalWidth, el.naturalHeight, t, fade, td.fx);
+            this.compositor.drawClip(clip, handle, el, el.naturalWidth, el.naturalHeight, t, fade, td.fx, mask);
           }
         } else {
           this.syncElement(el, clip, t);
           if (el.readyState >= 2) {
-            this.compositor.drawClip(clip, handle, el, el.videoWidth || 16, el.videoHeight || 9, t, fade, td.fx);
+            this.compositor.drawClip(clip, handle, el, el.videoWidth || 16, el.videoHeight || 9, t, fade, td.fx, mask);
           }
         }
       }
@@ -313,6 +316,22 @@ export class PreviewPlayer {
     fade = Math.max(0, Math.min(1, fade));
     el.muted = trackMuted || !clip.enabled || clip.gain <= 0 || fade <= 0;
     el.volume = Math.max(0, Math.min(1, clip.gain * fade));
+  }
+
+  /** Rasterized union of clip.masks in drawn-quad space (rebuilt when masks change). */
+  private maskCanvasFor(clip: Clip): HTMLCanvasElement | undefined {
+    if (!clip.masks?.length) return undefined;
+    const key = JSON.stringify(clip.masks);
+    let entry = this.maskCanvases.get(clip.id);
+    if (!entry) {
+      entry = { canvas: document.createElement("canvas"), dirtyFor: "" };
+      this.maskCanvases.set(clip.id, entry);
+    }
+    if (entry.dirtyFor !== key) {
+      rasterizeMasks(clip.masks, 256, 256, entry.canvas);
+      entry.dirtyFor = key;
+    }
+    return entry.canvas;
   }
 
   private textCanvasFor(clip: Clip & { kind: "text" }): HTMLCanvasElement {

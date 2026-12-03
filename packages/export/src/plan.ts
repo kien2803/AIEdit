@@ -350,8 +350,8 @@ function buildAudioSection(
 
 /**
  * True when the timeline contains features the filter-graph path can't express
- * (scene/adjustment clips, animated transforms, time remaps, transitions) —
- * the compositor must render frames for preview-accurate output.
+ * (scene/adjustment clips, animated transforms, time remaps, transitions,
+ * masks) — the compositor must render frames for preview-accurate output.
  */
 export function needsFrameRender(project: Project): boolean {
   for (const track of project.tracks) {
@@ -362,7 +362,13 @@ export function needsFrameRender(project: Project): boolean {
       if ("keys" in clip.transform) return true;
       if (clip.transitions && (clip.transitions.in || clip.transitions.out)) return true;
       if ((clip.kind === "video" || clip.kind === "audio") && clip.timeRemap) return true;
+      if (clip.masks?.length) return true;
     }
+  }
+  const hasMaskedElement = (els: { mask?: unknown; kind?: string; elements?: unknown[] }[]): boolean =>
+    els.some((e) => e.mask || (e.kind === "group" && hasMaskedElement((e.elements ?? []) as typeof els)));
+  for (const scene of Object.values(project.scenes ?? {})) {
+    if (hasMaskedElement(scene.elements)) return true;
   }
   return false;
 }

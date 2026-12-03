@@ -1,5 +1,5 @@
 import React from "react";
-import type { Clip, CropRect, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
+import type { Clip, CropRect, Mask, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
 import { clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
@@ -95,6 +95,8 @@ function ClipInspector({ clip }: { clip: Clip }) {
       )}
 
       {clip.kind === "video" && <CropFlipSection clip={clip} />}
+
+      {clip.kind !== "audio" && <MaskSection clip={clip} />}
 
       <TransformSection clip={clip} tr={tr} setTransform={setTransform} />
 
@@ -213,6 +215,57 @@ function CropFlipSection({ clip }: { clip: VideoClip }) {
           onClick={() => dispatch([{ type: "clip.set", clipId: clip.id, patch: { flipH: !clip.flipH } }], "flip h")}>⇋ H</button>
         <button className={clip.flipV ? "active" : ""} title="Mirror vertically"
           onClick={() => dispatch([{ type: "clip.set", clipId: clip.id, patch: { flipV: !clip.flipV } }], "flip v")}>⇅ V</button>
+      </div>
+    </div>
+  );
+}
+
+/** Alpha masks on a clip — union of keep-shapes minus inverted shapes (M3). */
+function MaskSection({ clip }: { clip: Clip }) {
+  const dispatch = useEditor((s) => s.dispatch);
+  const masks = clip.masks ?? [];
+  const setMasks = (next: Mask[]) =>
+    dispatch([{ type: "clip.set", clipId: clip.id, patch: { masks: next } }], "masks");
+  const patchMask = (id: string, patch: Partial<Mask>) =>
+    setMasks(masks.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  const addMask = (shape: Mask["shape"]) => {
+    const m: Mask = {
+      id: newId("mask"), shape, x: 0.5, y: 0.5, w: 0.5, h: 0.5,
+      feather: 0.05, expansion: 0,
+      ...(shape === "poly" ? { points: [{ x: 0.5, y: 0.15 }, { x: 0.85, y: 0.85 }, { x: 0.15, y: 0.85 }] } : {}),
+    };
+    setMasks([...masks, m]);
+  };
+  return (
+    <div className="in-sec">
+      <h4>Masks</h4>
+      {masks.map((m) => (
+        <div key={m.id} className="in-effect">
+          <div className="in-effect-head">
+            <span>{m.shape}</span>
+            <button onClick={() => setMasks(masks.filter((x) => x.id !== m.id))} aria-label="Remove mask">×</button>
+          </div>
+          <Slider label="X" value={m.x} min={0} max={1} onChange={(v) => patchMask(m.id, { x: v })} />
+          <Slider label="Y" value={m.y} min={0} max={1} onChange={(v) => patchMask(m.id, { y: v })} />
+          {m.shape !== "poly" && (
+            <>
+              <Slider label="W" value={m.w} min={0.05} max={1} onChange={(v) => patchMask(m.id, { w: v })} />
+              <Slider label="H" value={m.h} min={0.05} max={1} onChange={(v) => patchMask(m.id, { h: v })} />
+            </>
+          )}
+          <Slider label="Feather" value={m.feather} min={0} max={0.5} onChange={(v) => patchMask(m.id, { feather: v })} />
+          <Slider label="Expand" value={m.expansion} min={-0.5} max={0.5} onChange={(v) => patchMask(m.id, { expansion: v })} />
+          <label className="in-num">
+            <span>Invert</span>
+            <input type="checkbox" checked={m.invert ?? false}
+              onChange={(e) => patchMask(m.id, { invert: e.target.checked })} />
+          </label>
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+        <button onClick={() => addMask("rect")}>+ Rect</button>
+        <button onClick={() => addMask("ellipse")}>+ Ellipse</button>
+        <button onClick={() => addMask("poly")}>+ Poly</button>
       </div>
     </div>
   );
@@ -498,6 +551,40 @@ function ElementInspector({ sceneId, el }: { sceneId: string; el: SceneElement }
           <textarea value={el.content} onChange={(e) => set({ content: e.target.value })} />
           <Num label="Font size" value={el.style.fontSize} step={4} min={8}
             onChange={(v) => set({ fontSize: v })} />
+        </>
+      )}
+      <div className="in-num">
+        <span>Mask</span>
+        <select
+          value={el.mask?.shape ?? "none"}
+          onChange={(e) => {
+            const shape = e.target.value;
+            if (shape === "none") set({ mask: null });
+            else set({
+              mask: {
+                id: el.mask?.id ?? newId("mask"), shape: shape as Mask["shape"],
+                x: el.mask?.x ?? 0.5, y: el.mask?.y ?? 0.5, w: el.mask?.w ?? 0.8, h: el.mask?.h ?? 0.8,
+                feather: el.mask?.feather ?? 0.1, expansion: el.mask?.expansion ?? 0,
+                ...(shape === "poly" ? { points: el.mask?.points ?? [{ x: 0.5, y: 0.1 }, { x: 0.9, y: 0.9 }, { x: 0.1, y: 0.9 }] } : {}),
+              },
+            });
+          }}
+        >
+          <option value="none">none</option>
+          <option value="rect">rect</option>
+          <option value="ellipse">ellipse</option>
+          <option value="poly">poly</option>
+        </select>
+      </div>
+      {el.mask && (
+        <>
+          <Slider label="Feather" value={el.mask.feather} min={0} max={0.5}
+            onChange={(v) => set({ mask: { ...el.mask!, feather: v } })} />
+          <label className="in-num">
+            <span>Invert</span>
+            <input type="checkbox" checked={el.mask.invert ?? false}
+              onChange={(e) => set({ mask: { ...el.mask!, invert: e.target.checked } })} />
+          </label>
         </>
       )}
     </div>

@@ -136,6 +136,8 @@ interface ClipBase {
   /** Mirror horizontally/vertically in clip-local space (folds into the draw transform). */
   flipH?: boolean;
   flipV?: boolean;
+  /** Alpha masks over the drawn quad (multiplied into alpha; export = frame-render). */
+  masks?: Mask[];
 }
 
 export interface TransitionSpec {
@@ -149,6 +151,29 @@ export interface CropRect {
   top: number;
   right: number;
   bottom: number;
+}
+
+/**
+ * Alpha mask on a clip or scene element. Geometry lives in the drawn
+ * quad's normalized space (0..1, origin top-left of the drawn content) —
+ * the mask scales with whatever transform is applied.
+ */
+export interface Mask {
+  id: string;
+  shape: "rect" | "ellipse" | "poly";
+  /** Center + size as fractions of the drawn quad. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Polygon points (normalized 0..1) when shape === "poly". */
+  points?: { x: number; y: number }[];
+  /** Edge softness, fraction of the quad (0 = hard edge). */
+  feather: number;
+  /** Grow (+) or shrink (-) the mask before feathering. */
+  expansion: number;
+  /** Keep outside instead of inside. */
+  invert?: boolean;
 }
 
 export interface VideoClip extends ClipBase {
@@ -316,6 +341,8 @@ interface ElementBase {
   end: TimeTicks;
   transform: Keyframed<Transform>;
   enabled: boolean;
+  /** Alpha mask in scene-space fractions (0..1 of the scene frame). */
+  mask?: Mask;
 }
 
 export interface ShapeElement extends ElementBase {

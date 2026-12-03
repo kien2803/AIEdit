@@ -28,12 +28,15 @@ uniform float uTemperature;
 uniform float uGrayscale;
 uniform float uVignette;
 uniform vec4 uCrop;      // edge fractions: left, top, right, bottom
+uniform sampler2D uMask; // drawn-quad alpha mask (r channel = keep)
+uniform float uHasMask;
 out vec4 frag;
 void main() {
   vec2 uv = vec2(
     uCrop.x + vUV.x * (1.0 - uCrop.x - uCrop.z),
     uCrop.y + vUV.y * (1.0 - uCrop.y - uCrop.w));
   vec4 c = texture(uTex, uv);
+  float keep = mix(1.0, texture(uMask, vUV).r, uHasMask);
   vec3 rgb = c.rgb * exp2(uExposure);
   rgb = (rgb - 0.5) * uContrast + 0.5;
   float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -42,7 +45,7 @@ void main() {
   rgb = mix(rgb, vec3(luma), uGrayscale);
   float d = distance(vUV, vec2(0.5));
   rgb *= 1.0 - uVignette * smoothstep(0.35, 0.75, d);
-  frag = vec4(clamp(rgb, 0.0, 1.0), c.a * uOpacity);
+  frag = vec4(clamp(rgb, 0.0, 1.0), c.a * uOpacity * keep);
 }`;
 
 function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
@@ -80,6 +83,7 @@ export class Compositor {
   private prog: WebGLProgram;
   private vbo: WebGLBuffer;
   private texCache = new WeakMap<object, WebGLTexture>();
+  private maskTex: WebGLTexture | null = null;
   private fbo: WebGLFramebuffer;
   private fboTex: WebGLTexture;
   private W: number;
@@ -121,7 +125,7 @@ export class Compositor {
 
     this.uModel = gl.getUniformLocation(prog, "uModel")!;
     this.uniforms = {};
-    for (const n of ["uTex", "uOpacity", "uExposure", "uContrast", "uSaturation", "uTemperature", "uGrayscale", "uVignette", "uCrop"]) {
+    for (const n of ["uTex", "uOpacity", "uExposure", "uContrast", "uSaturation", "uTemperature", "uGrayscale", "uVignette", "uCrop", "uMask", "uHasMask"]) {
       this.uniforms[n] = gl.getUniformLocation(prog, n);
     }
     gl.enable(gl.BLEND);
@@ -178,6 +182,7 @@ export class Compositor {
     gl.uniform1f(this.u("uGrayscale"), post.grayscale);
     gl.uniform1f(this.u("uVignette"), post.vignette);
     gl.uniform4f(this.u("uCrop"), 0, 0, 0, 0);
+    gl.uniform1f(this.u("uHasMask"), 0);
     const identity = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     gl.uniformMatrix3fv(this.uModel, false, identity);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -228,9 +233,10 @@ export class Compositor {
     return tex;
   }
 
-  /** Per-frame transition draw modifiers (P5 presentations). */
+  /** Per-frame transition draw modifiers (P5 presentations). `mask` = rasterized alpha canvas (drawn-quad space). */
   drawClip(clip: Clip, handle: MediaHandle, source: TexImageSource, srcW: number, srcH: number, t: TimeTicks, opacityMul = 1,
     drawFx?: { offsetX?: number; scissor?: { x: number; y: number; w: number; h: number } },
+    mask?: TexImageSource,
   ): void {
     const gl = this.gl;
     const tex = this.textureFor(source, handle);
@@ -238,6 +244,28 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform1i(this.u("uTex"), 0);
+
+    if (mask) {
+      if (!this.maskTex) {
+        this.maskTex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+      }
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mask);
+      gl.uniform1i(this.u("uMask"), 1);
+      gl.uniform1f(this.u("uHasMask"), 1);
+      gl.activeTexture(gl.TEXTURE0);
+    } else {
+      gl.uniform1f(this.u("uHasMask"), 0);
+    }
 
     if (drawFx?.scissor) {
       const s = drawFx.scissor;

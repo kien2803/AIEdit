@@ -135,4 +135,25 @@ describe("buildFramePlan (P8)", () => {
     p.tracks[0]!.transitions = [{ id: "tr1", aId: "x", bId: "y", duration: sec(1), timing: "linear", presentation: "crossfade" }];
     expect(needsFrameRender(p)).toBe(true);
   });
+
+  it("clip masks force the frame-render path", () => {
+    const p = frameProject();
+    (p.tracks[0]!.clips[0] as VideoClip).masks = [
+      { id: "m1", shape: "ellipse", x: 0.5, y: 0.5, w: 0.6, h: 0.6, feather: 0.1, expansion: 0 },
+    ];
+    expect(needsFrameRender(p)).toBe(true);
+  });
+
+  it("element masks inside scenes force the frame-render path", () => {
+    const p = frameProject();
+    p.scenes["s1"] = {
+      id: "s1", name: "S", duration: sec(5),
+      elements: [{
+        id: "e1", name: "box", kind: "shape", shape: "rect", fill: "#fff", w: 100, h: 100,
+        start: 0, end: sec(5), transform: { static: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } }, enabled: true,
+        mask: { id: "m1", shape: "rect", x: 0.5, y: 0.5, w: 0.8, h: 0.8, feather: 0, expansion: 0 },
+      }],
+    };
+    expect(needsFrameRender(p)).toBe(true);
+  });
 });

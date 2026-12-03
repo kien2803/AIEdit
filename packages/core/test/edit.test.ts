@@ -190,6 +190,61 @@ describe("crop / flip / timeRemap via clip.set (M2)", () => {
   });
 });
 
+describe("masks via clip.set / element.set (M3)", () => {
+  const oneClip = (p: Project, trackId: string) =>
+    applyOps(p, [
+      { type: "clip.add", trackId, clip: makeVideoClip({ id: "v", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(10) }) },
+    ]).next;
+
+  const ellipse = { id: "m1", shape: "ellipse" as const, x: 0.5, y: 0.5, w: 0.6, h: 0.6, feather: 0.1, expansion: 0 };
+
+  it("sets and replaces the mask list; inverse restores", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    const { next, inverse } = applyOps(base, [
+      { type: "clip.set", clipId: "v", patch: { masks: [ellipse] } },
+    ]);
+    const c = media("v", next);
+    expect(c.masks).toHaveLength(1);
+    expect(c.masks![0]!.shape).toBe("ellipse");
+    const back = applyOps(next, inverse).next;
+    expect(media("v", back).masks).toBeUndefined();
+  });
+
+  it("rejects out-of-range mask params and poly with < 3 points", () => {
+    const { p, trackId } = fixture();
+    const base = oneClip(p, trackId);
+    expect(() => applyOps(base, [
+      { type: "clip.set", clipId: "v", patch: { masks: [{ ...ellipse, feather: 0.9 }] } },
+    ])).toThrow(/feather/);
+    expect(() => applyOps(base, [
+      {
+        type: "clip.set", clipId: "v",
+        patch: { masks: [{ id: "m2", shape: "poly", x: 0.5, y: 0.5, w: 0.5, h: 0.5, feather: 0, expansion: 0, points: [{ x: 0, y: 0 }, { x: 1, y: 0 }] }] },
+      },
+    ])).toThrow(/poly/);
+  });
+
+  it("element.set applies and clears a scene-space mask", () => {
+    const p = createProject();
+    p.scenes["s1"] = {
+      id: "s1", name: "S", duration: sec(5),
+      elements: [{
+        id: "e1", name: "box", kind: "shape", shape: "rect", fill: "#fff", w: 100, h: 100,
+        start: 0, end: sec(5), transform: { static: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } }, enabled: true,
+      }],
+    };
+    const { next } = applyOps(p, [
+      { type: "element.set", sceneId: "s1", elementId: "e1", patch: { mask: ellipse } },
+    ]);
+    expect(next.scenes["s1"]!.elements[0]!.mask?.shape).toBe("ellipse");
+    const { next: cleared } = applyOps(next, [
+      { type: "element.set", sceneId: "s1", elementId: "e1", patch: { mask: null } },
+    ]);
+    expect(cleared.scenes["s1"]!.elements[0]!.mask).toBeUndefined();
+  });
+});
+
 describe("linked clips", () => {
   it("link/unlink roundtrip via ops and expandLinked gathers partners", () => {
     const p = createProject();

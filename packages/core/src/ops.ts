@@ -1,6 +1,6 @@
 import { produce, type Draft } from "immer";
 import type {
-  AdjustmentClip, AudioClip, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, Marker, MediaAsset,
+  AdjustmentClip, AudioClip, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, Marker, Mask, MediaAsset,
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
   TextStyle, Track, TrackId, TrackTransition, Transform, VideoClip,
 } from "./model.js";
@@ -76,6 +76,8 @@ export interface ElementPatch {
   content?: string;
   fontSize?: number;
   color?: string;
+  /** Scene-space mask on the element; null clears. */
+  mask?: Mask | null;
 }
 
 export interface ClipPatch {
@@ -104,6 +106,8 @@ export interface ClipPatch {
   crop?: CropRect | null;
   /** Speed ramp / freeze map on media clips; null clears. */
   timeRemap?: Keyframed<TimeTicks> | null;
+  /** Replace the clip's mask list (drawn-quad space; export = frame-render). */
+  masks?: Mask[];
 }
 
 /** Context recorded with every dispatched batch — the future training signal. */
@@ -256,11 +260,37 @@ function assertValid(p: Project, op: Op): void {
       if (op.patch.timeRemap !== undefined && op.patch.timeRemap !== null && !isMediaClip(c)) {
         throw new Error("clip.set: timeRemap only applies to media clips");
       }
+      if (op.patch.masks) {
+        for (const m of op.patch.masks) {
+          const bad = validateMask(m);
+          if (bad) throw new Error(`clip.set: ${bad}`);
+        }
+      }
+      break;
+    }
+    case "element.set": {
+      if (op.patch.mask !== undefined && op.patch.mask !== null) {
+        const bad = validateMask(op.patch.mask);
+        if (bad) throw new Error(`element.set: ${bad}`);
+      }
       break;
     }
     default:
       break;
   }
+}
+
+function validateMask(m: Mask): string | null {
+  if (!m.id || !["rect", "ellipse", "poly"].includes(m.shape)) return "mask needs id + valid shape";
+  for (const [k, v] of [["x", m.x], ["y", m.y], ["w", m.w], ["h", m.h]] as const) {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1) return `mask.${k} must be 0..1`;
+  }
+  if (m.shape === "poly" && (!Array.isArray(m.points) || m.points.length < 3)) {
+    return "poly mask needs >= 3 points";
+  }
+  if (typeof m.feather !== "number" || m.feather < 0 || m.feather > 0.5) return "mask.feather must be 0..0.5";
+  if (typeof m.expansion !== "number" || m.expansion < -0.5 || m.expansion > 0.5) return "mask.expansion must be -0.5..0.5";
+  return null;
 }
 
 function applyOne(d: Draft<Project>, op: Op): void {
@@ -399,6 +429,10 @@ function applyOne(d: Draft<Project>, op: Op): void {
         if (p.start !== undefined) el.start = p.start;
         if (p.end !== undefined) el.end = p.end;
         if (p.transform !== undefined) el.transform = p.transform as never;
+        if (p.mask !== undefined) {
+          if (p.mask === null) delete el.mask;
+          else el.mask = p.mask as Draft<Mask>;
+        }
         if (el.kind === "shape" && p.fill !== undefined) el.fill = p.fill;
         if (el.kind === "text") {
           if (p.content !== undefined) el.content = p.content;
@@ -476,6 +510,7 @@ function applyOne(d: Draft<Project>, op: Op): void {
       if (p.transitions !== undefined) c.transitions = p.transitions;
       if (p.flipH !== undefined) c.flipH = p.flipH;
       if (p.flipV !== undefined) c.flipV = p.flipV;
+      if (p.masks !== undefined) c.masks = p.masks as Draft<Mask[]>;
       if (isMediaClip(c)) {
         if (p.gain !== undefined) c.gain = p.gain;
         if (p.fadeIn !== undefined) c.fadeIn = p.fadeIn;
