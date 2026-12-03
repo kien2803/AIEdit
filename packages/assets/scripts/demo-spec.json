@@ -1,0 +1,12 @@
+{
+  "width": 1920, "height": 1080, "fps": 30,
+  "music": "pk_pad_ambient", "musicGain": 0.4,
+  "scenes": [
+    { "preset": "title-slam", "params": { "text": "AIEDIT", "fontSize": 220 }, "sfx": "pk_impact",
+      "transition": { "presentation": "dip-black", "duration": 0.6 } },
+    { "preset": "word-rise", "params": { "text": "Edit videos with words", "fontSize": 100 }, "sfx": "pk_whoosh",
+      "transition": { "presentation": "crossfade", "duration": 0.5 } },
+    { "preset": "stagger-cards", "params": { "t1": "Timeline", "t2": "Presets", "t3": "Export" }, "sfx": "pk_pop" },
+    { "preset": "particle-confetti", "params": { "text": "Try it now", "color": "#4f8cff" }, "sfx": "pk_shimmer" }
+  ]
+}

@@ -351,17 +351,18 @@ export const MOTION_PRESETS: MotionPreset[] = [
                 transform: kf([[0, { x: lx - 190, y, scaleY: 0, opacity: 0 }, "out"], [sec(0.3), { x: lx - 190, y, opacity: 1 }, "linear"],
                     [dur - sec(0.4), { opacity: 1 }, "out"], [dur - 1, { opacity: 0 }, "linear"]]),
             }));
+            const nameWin = dur - sec(0.15), subWin = dur - sec(0.35); // element-local windows (keyframes sample at t - el.start)
             scene.elements.push(makeSceneTextElement({ // name
                 name: "name", content: str(i.params, "title", "Name"), start: sec(0.15) as TimeTicks, end: dur,
                 style: { fontFamily: "sans-serif", fontSize: 72, color: tc, align: "left" },
                 transform: kf([[0, { x: lx, y: y - 30, opacity: 0 }, "out"], [sec(0.4), { x: lx, y: y - 30, opacity: 1 }, "linear"],
-                    [dur - sec(0.4), { x: lx, y: y - 30, opacity: 1 }, "out"], [dur - 1, { x: lx, y: y - 30, opacity: 0 }, "linear"]]),
+                    [nameWin - sec(0.4), { x: lx, y: y - 30, opacity: 1 }, "out"], [nameWin - 1, { x: lx, y: y - 30, opacity: 0 }, "linear"]]),
             }));
             scene.elements.push(makeSceneTextElement({ // subtitle
                 name: "sub", content: str(i.params, "sub", ""), start: sec(0.35) as TimeTicks, end: dur,
                 style: { fontFamily: "sans-serif", fontSize: 44, color: tc, align: "left" },
                 transform: kf([[0, { x: lx + 20, y: y + 52, opacity: 0 }, "out"], [sec(0.4), { x: lx, y: y + 52, opacity: 1 }, "linear"],
-                    [dur - sec(0.4), { x: lx, y: y + 52, opacity: 1 }, "out"], [dur - 1, { x: lx, y: y + 52, opacity: 0 }, "linear"]]),
+                    [subWin - sec(0.4), { x: lx, y: y + 52, opacity: 1 }, "out"], [subWin - 1, { x: lx, y: y + 52, opacity: 0 }, "linear"]]),
             }));
             const ops: Op[] = [];
             const cid = emitScene(i, ops, scene);
@@ -623,9 +624,10 @@ export const MOTION_PRESETS: MotionPreset[] = [
             const scene = makeScene({ id: i.newId("scene"), name: "Stagger cards", duration: dur });
             for (let c = 0; c < 3; c++) {
                 const x = (c - 1) * (cardW + gap), d = c * sec(0.22);
+                const cardWin = dur - d, textWin = dur - d - sec(0.15); // element-local windows
                 const settle: Array<[TimeTicks, Partial<Transform>, string]> = [
                     [0, { y: 240, opacity: 0 }, "spring"], [sec(0.8), { y: 0, opacity: 1 }, "linear"],
-                    [dur - sec(0.5), { opacity: 1 }, "out"], [dur - 1, { opacity: 0 }, "linear"],
+                    [cardWin - sec(0.5), { opacity: 1 }, "out"], [cardWin - 1, { opacity: 0 }, "linear"],
                 ];
                 scene.elements.push(makeShapeElement({
                     name: `card${c}`, shape: "rect", fill: str(i.params, "card", "#1b1f2a"), w: cardW, h: cardH, cornerRadius: 28,
@@ -636,7 +638,7 @@ export const MOTION_PRESETS: MotionPreset[] = [
                     name: `ct${c}`, content: str(i.params, `t${c + 1}`, ""), start: (d + sec(0.15)) as TimeTicks, end: dur,
                     style: { fontFamily: "sans-serif", fontSize: 64, color: str(i.params, "textColor", "#ffffff"), align: "center" },
                     transform: kf([[0, { x, y: 40, opacity: 0 }, "out"], [sec(0.5), { x, y: 0, opacity: 1 }, "linear"],
-                        [dur - sec(0.5), { x, opacity: 1 }, "out"], [dur - 1, { x, opacity: 0 }, "linear"]]),
+                        [textWin - sec(0.5), { x, opacity: 1 }, "out"], [textWin - 1, { x, opacity: 0 }, "linear"]]),
                 }));
             }
             const ops: Op[] = [];

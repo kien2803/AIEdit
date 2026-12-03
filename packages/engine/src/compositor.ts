@@ -105,7 +105,7 @@ export class Compositor {
     // pos.xy (NDC quad) + uv
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
       -1, -1, 0, 0,  1, -1, 1, 0,  -1, 1, 0, 1,
-      -1, -1, 0, 0,  1, 1, 1, 1,   1, -1, 1, 0,
+      -1, 1, 0, 1,   1, -1, 1, 0,   1, 1, 1, 1,
     ]), gl.STATIC_DRAW);
     this.vbo = vbo;
     const aPos = gl.getAttribLocation(prog, "aPos");
