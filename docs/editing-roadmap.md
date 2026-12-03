@@ -114,21 +114,21 @@ model+ops+preview+export or only some of those.
   ⛓ link/unlink buttons + Ctrl+L / Ctrl+Shift+L, Alt+,. slip ·
   Ctrl+,. slide · Shift+,. roll; linked clips follow drag-move,
   nudge and delete. Tests: `core/test/edit.test.ts` (6).
-- **M2 — Crop/flip/freeze + speed surface**: `crop` rect on VideoClip,
+- **M2 — Crop/flip/freeze + speed surface** ✅ — `crop` rect on VideoClip,
   dedicated freeze-frame op (timeRemap hold), flip ops, export parity
   (ffmpeg crop/hflip/vflip/fps+setpts), tests + e2e.
-- **M3 — Masks engine**: `Mask` on clips/elements (rect/ellipse/poly,
-  feather, expansion, keyframed), compositor stencil pass, ffmpeg
-  maskedmerge/geq mapping or honest "preview-only for path masks" flag.
-- **M4 — Color engine v2**: highlights/shadows, tint, HSL, curves
-  (LUT-able), LUT loading (file → uniforms/3D lut), sharpen; extend
-  `EffectUniforms` + eqParams mapping; scopes as preview overlay.
-- **M5 — Audio engine**: keyframed gain/pan (Keyframed on clips),
-  per-clip EQ/comp/limiter params → WebAudio nodes + ffmpeg filter chain;
-  audio crossfade between adjacent clips.
-- **M6 — Performance**: preview quality scale, frame cache keyed by
-  (t, opLogVersion), batch export queue, proxy media swap.
-- **M7 — Text/MG depth**: motion blur (subframe sampling), per-element
+- **M3 — Masks engine** ✅ — `Mask` on clips/elements (rect/ellipse/poly,
+  feather, expansion, keyframed), compositor stencil pass; masked clips
+  route to the frame-render export path.
+- **M4 — Color engine v2** ✅ — wheels (highlights/shadows), tint, HSL,
+  curves (LUT-able), LUT loading (.cube → atlas texture), sharpen;
+  `EffectUniforms` + eqParams mapping extended.
+- **M5 — Audio engine** ✅ — keyframed gain/pan (Keyframed on clips),
+  per-clip EQ/comp/limiter → WebAudio nodes + ffmpeg filter chain;
+  A/B transition tails produce audio crossfades between adjacent clips.
+- **M6 — Performance** ✅ — preview quality scale, frame cache keyed by
+  (t, project version), export queue with job list, proxy media swap.
+- **M7 — Text/MG depth** ✅ — motion blur (subframe sampling), per-element
   effects, camera element, chroma key + blend modes in compositor.
 
 Every milestone: typed model → ops → UI → preview → export → validate → tests.
