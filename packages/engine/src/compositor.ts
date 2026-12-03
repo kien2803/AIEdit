@@ -1,7 +1,7 @@
 import type { Clip, EffectInstance, LutData, Project, Transform } from "@aiedit/core";
 import { sample, ticks } from "@aiedit/core";
 import type { TimeTicks } from "@aiedit/core";
-import { uniformsFor, type EffectUniforms } from "./effects.js";
+import { uniformsFor, NEUTRAL_UNIFORMS, type EffectUniforms } from "./effects.js";
 import { lutAtlasPixels } from "./lut.js";
 import type { MediaHandle } from "./mediaPool.js";
 
@@ -224,6 +224,12 @@ export class Compositor {
     this.resizeCanvas();
   }
 
+  /**
+   * Preview quality scale (M6): 1 = full device-pixel rendering, 0.5 = half
+   * resolution. Scales the backing store only — layout/CSS size is unchanged.
+   */
+  quality = 1;
+
   /** Backing canvas — exposed read-only for frame capture (e.g. vision review). */
   get element(): HTMLCanvasElement { return this.canvas; }
 
@@ -273,13 +279,31 @@ export class Compositor {
 
   resizeCanvas(): void {
     // canvas pixel size is managed by CSS/layout; keep backing store matched
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = (window.devicePixelRatio || 1) * this.quality;
     const w = Math.round(this.canvas.clientWidth * dpr) || this.W;
     const h = Math.round(this.canvas.clientHeight * dpr) || this.H;
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
     }
+  }
+
+  /** Blit a cached/external image fullscreen with neutral uniforms (frame cache hits). */
+  blit(src: TexImageSource): void {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.uniform1i(this.u("uTex"), 0);
+    gl.uniform1f(this.u("uOpacity"), 1);
+    gl.uniform4f(this.u("uCrop"), 0, 0, 0, 0);
+    gl.uniform1f(this.u("uHasMask"), 0);
+    this.applyFx(NEUTRAL_UNIFORMS, this.canvas.width || 1, this.canvas.height || 1);
+    const identity = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    gl.uniformMatrix3fv(this.uModel, false, identity);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
   private u(name: string): WebGLUniformLocation | null {

@@ -68,7 +68,8 @@ export type ClipKeyField = "transform" | "gain" | "pan";
 export interface AssetPatch {
   name?: string;
   analysis?: MediaAsset["analysis"];
-  proxyUrl?: string;
+  /** Alternate playback-only media URL (M6 proxies); null clears. */
+  proxyUrl?: string | null;
 }
 
 export interface ElementPatch {
@@ -708,6 +709,7 @@ function inverseOf(p: Project, op: Op): Op[] {
       for (const k of Object.keys(op.patch) as (keyof AssetPatch)[]) {
         const v = rec[k];
         if (v !== undefined) (patch as Record<string, unknown>)[k] = v;
+        else if (k === "proxyUrl") patch.proxyUrl = null; // undefined -> clear on undo
       }
       return [{ type: "asset.set", assetId: op.assetId, patch }];
     }

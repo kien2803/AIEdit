@@ -111,6 +111,14 @@ input[type="range"] { accent-color: var(--color-accent); padding: 0; border: 0; 
 .pv-canvas { flex: 1; width: 100%; min-height: 0; object-fit: contain; display: block; }
 .pv-transport { display: flex; align-items: center; justify-content: center; gap: var(--space-2xs); padding: var(--space-2xs) var(--space-xs); background: var(--color-paper-2); border-top: var(--rule-hair) solid var(--color-rule); }
 .pv-transport button { min-height: 32px; min-width: 36px; padding: 0 var(--space-xs); }
+.pv-quality { min-height: 28px; font-size: var(--text-xs); margin-left: var(--space-2xs); }
+
+.export-queue { position: relative; font-size: var(--text-xs); }
+.export-queue summary { cursor: pointer; padding: var(--space-2xs) var(--space-xs); }
+.export-queue-list { position: absolute; right: 0; top: 100%; z-index: 60; min-width: 220px; background: var(--color-paper-2); border: var(--rule-hair) solid var(--color-rule); padding: var(--space-2xs); display: flex; flex-direction: column; gap: 2px; }
+.export-job { display: flex; justify-content: space-between; gap: var(--space-xs); padding: 2px var(--space-2xs); }
+.export-job.st-done { color: var(--color-accent, #7fd4a0); }
+.export-job.st-failed { color: var(--color-danger, #e06c6c); }
 .pv-tc { font-variant-numeric: tabular-nums; font-size: var(--text-xs); color: var(--color-muted); margin-left: auto; }
 .pv-err { position: absolute; inset: 0; display: grid; place-items: center; color: var(--color-error); background: color-mix(in oklab, var(--color-paper) 80%, transparent); font-size: var(--text-xs); padding: var(--space-md); text-align: center; z-index: 4; }
 

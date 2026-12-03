@@ -13,7 +13,10 @@ export function MediaBin(): React.ReactElement {
   const thumbs = useEditor((s) => s.thumbs);
   const analysis = useEditor((s) => s.analysis);
   const runAnalysis = useEditor((s) => s.runAnalysis);
+  const dispatch = useEditor((s) => s.dispatch);
   const inputRef = useRef<HTMLInputElement>(null);
+  const proxyRef = useRef<HTMLInputElement>(null);
+  const proxyTarget = useRef<string | null>(null);
 
   const assets = Object.values(project.assets);
 
@@ -26,6 +29,17 @@ export function MediaBin(): React.ReactElement {
           ref={inputRef} type="file" multiple hidden
           accept="video/*,audio/*,image/*"
           onChange={(e) => { if (e.target.files) void importFiles(e.target.files); e.target.value = ""; }}
+        />
+        <input
+          ref={proxyRef} type="file" hidden accept="video/*"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            const id = proxyTarget.current;
+            if (f && id) {
+              dispatch([{ type: "asset.set", assetId: id, patch: { proxyUrl: URL.createObjectURL(f) } }], "set proxy");
+            }
+            e.target.value = "";
+          }}
         />
       </div>
       <div className="mb-list" style={{ flex: "0 0 55%" }}>
@@ -59,6 +73,21 @@ export function MediaBin(): React.ReactElement {
                   >{st === "completed" ? <Icon name="check" size={10} /> : st === "analyzing" ? "…" : st === "pending" ? "·" : "!"}</span>
                 : null;
             })()}
+            {a.kind === "video" && (
+              <button
+                className={a.proxyUrl ? "active" : ""}
+                title={a.proxyUrl ? "Proxy attached (preview only) — click to remove" : "Attach a lightweight proxy file for preview"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (a.proxyUrl) {
+                    dispatch([{ type: "asset.set", assetId: a.id, patch: { proxyUrl: null } }], "clear proxy");
+                  } else {
+                    proxyTarget.current = a.id;
+                    proxyRef.current?.click();
+                  }
+                }}
+              >P</button>
+            )}
             <button onClick={() => addToTimeline(a.id)} title="Add to timeline">+</button>
             <button onClick={() => removeAsset(a.id)} title="Remove asset">×</button>
           </div>

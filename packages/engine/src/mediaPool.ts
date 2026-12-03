@@ -2,6 +2,8 @@ import type { AssetId, Clip, MediaAsset } from "@aiedit/core";
 
 export interface MediaHandle {
   clipId: string;
+  /** Asset backing this handle (media clips + footage elements only). */
+  assetId?: string;
   /** video/audio element, or img element for still-image assets. */
   el: HTMLVideoElement | HTMLImageElement;
   /** For text/scene clips: a 2D canvas rendered by the compositor. */
@@ -19,6 +21,35 @@ export class MediaPool {
 
   registerAsset(a: MediaAsset): void {
     this.assetOf.set(a.id, a);
+  }
+
+  /**
+   * Sync the registered asset table with the project's. When an asset's
+   * effective media source changes (proxyUrl swap — M6), drop the handles
+   * bound to it so they rebuild against the new URL.
+   */
+  syncAssets(assets: Record<string, MediaAsset>): void {
+    for (const a of Object.values(assets)) {
+      const prev = this.assetOf.get(a.id);
+      this.assetOf.set(a.id, a);
+      if (prev && (prev.proxyUrl ?? prev.sourceUrl) !== (a.proxyUrl ?? a.sourceUrl)) {
+        this.dropAsset(a.id);
+      }
+    }
+  }
+
+  private dropAsset(assetId: string): void {
+    for (const [id, h] of this.handles) {
+      if (h.assetId !== assetId) continue;
+      if (h.el instanceof HTMLVideoElement) {
+        h.el.pause();
+        h.el.removeAttribute("src");
+        h.el.load();
+      } else if (h.el) {
+        h.el.removeAttribute("src");
+      }
+      this.handles.delete(id);
+    }
   }
 
   /** Element for this clip, creating it lazily. Returns undefined for text clips. */
@@ -39,7 +70,7 @@ export class MediaPool {
     const asset = this.assetOf.get(id);
     if (!asset) return undefined;
     const el = mediaElementFor(asset);
-    const h: MediaHandle = { clipId: clip.id, el };
+    const h: MediaHandle = { clipId: clip.id, assetId: id, el };
     this.handles.set(clip.id, h);
     return h;
   }
@@ -55,7 +86,7 @@ export class MediaPool {
     const asset = this.assetOf.get(assetId);
     if (!asset) return undefined;
     const el = mediaElementFor(asset);
-    const h: MediaHandle = { clipId: key, el };
+    const h: MediaHandle = { clipId: key, assetId, el };
     this.handles.set(key, h);
     return h;
   }

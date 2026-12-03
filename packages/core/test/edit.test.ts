@@ -376,3 +376,20 @@ describe("audio engine (M5)", () => {
     expect(() => applyOps(n, [{ type: "key.set", clipId: "tx", field: "gain", at: 0, value: 0.5 }])).toThrow();
   });
 });
+
+describe("proxy media swap (M6)", () => {
+  it("asset.set proxyUrl attaches and clears", () => {
+    const { p } = fixture();
+    const { next, inverse } = applyOps(p, [
+      { type: "asset.set", assetId: "asset1", patch: { proxyUrl: "blob:proxy" } },
+    ]);
+    expect(next.assets.asset1!.proxyUrl).toBe("blob:proxy");
+    const { next: n2 } = applyOps(next, [
+      { type: "asset.set", assetId: "asset1", patch: { proxyUrl: null } },
+    ]);
+    expect(n2.assets.asset1!.proxyUrl).toBeNull();
+    // inverse of the first op also clears the proxy
+    const restored = applyOps(next, inverse).next;
+    expect(restored.assets.asset1!.proxyUrl ?? undefined).toBeUndefined();
+  });
+});

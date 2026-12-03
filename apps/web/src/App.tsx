@@ -85,6 +85,8 @@ export function App(): React.ReactElement {
   const exportSession = useEditor((s) => s.exportSession);
   const exportVideo = useEditor((s) => s.exportVideo);
   const exportProgress = useEditor((s) => s.exportProgress);
+  const exportJobs = useEditor((s) => s.exportJobs);
+  const clearExportJobs = useEditor((s) => s.clearExportJobs);
   const cancelExport = useEditor((s) => s.cancelExport);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
@@ -121,11 +123,29 @@ export function App(): React.ReactElement {
         </select>
         <button onClick={() => setSettingsOpen(true)} title="AI settings" aria-label="AI settings"><Icon name="gear" /></button>
         <button onClick={exportSession} title="Export edit session log (training data)"><Icon name="log" />Log</button>
-        <button className="btn-primary" onClick={() => void exportVideo()} disabled={exportProgress !== null}>
+        <button className="btn-primary" onClick={() => void exportVideo()}>
           <Icon name="export" />{exportProgress === null ? "Export MP4" : `${(exportProgress * 100).toFixed(0)}%`}
         </button>
         {exportProgress !== null && (
           <button onClick={cancelExport} title="Cancel export" aria-label="Cancel export">×</button>
+        )}
+        {exportJobs.length > 0 && (
+          <details className="export-queue">
+            <summary title="Export queue">Queue ({exportJobs.length})</summary>
+            <div className="export-queue-list">
+              {exportJobs.map((j) => (
+                <div key={j.id} className={`export-job st-${j.status}`}>
+                  <span>{j.label}</span>
+                  <span>
+                    {j.status === "running" ? `${(j.progress * 100).toFixed(0)}%`
+                      : j.status === "failed" ? (j.error ?? "failed")
+                      : j.status}
+                  </span>
+                </div>
+              ))}
+              <button onClick={clearExportJobs} title="Clear finished jobs">Clear finished</button>
+            </div>
+          </details>
         )}
       </div>
       <div className="app-bin"><MediaBin /></div>

@@ -14,11 +14,14 @@ export function Preview(): React.ReactElement {
   const setPlayer = useEditor((s) => s.setPlayer);
   const togglePlay = useEditor((s) => s.togglePlay);
   const player = useEditor((s) => s.player);
+  const previewQuality = useEditor((s) => s.previewQuality);
+  const setPreviewQuality = useEditor((s) => s.setPreviewQuality);
 
   const [engineErr, setEngineErr] = React.useState<string | null>(null);
   useEffect(() => {
     try {
       const p = new PreviewPlayer(canvasRef.current!, useEditor.getState().project);
+      p.setQuality(useEditor.getState().previewQuality);
       playerRef.current = p;
       setPlayer(p);
       const off = p.onTick((t) => useEditor.setState({ playhead: t }));
@@ -45,6 +48,15 @@ export function Preview(): React.ReactElement {
         <button onClick={togglePlay} title="Play/Pause (Space)" aria-label={playing ? "Pause" : "Play"}><Icon name={playing ? "pause" : "play"} /></button>
         <button onClick={() => seek(timelineEnd(project))} title="End" aria-label="Go to end"><Icon name="skipFwd" /></button>
         <span className="pv-tc">{formatTimecode(playhead, project.settings.fps)}</span>
+        <select
+          className="pv-quality" title="Preview render scale" aria-label="Preview quality"
+          value={previewQuality}
+          onChange={(e) => setPreviewQuality(Number(e.target.value))}
+        >
+          <option value={1}>Full</option>
+          <option value={0.5}>½</option>
+          <option value={0.25}>¼</option>
+        </select>
       </div>
     </div>
   );

@@ -56,6 +56,11 @@ interface EditorState {
   exportCancel: boolean;
   /** last export's instrumentation — honest perf numbers, not guesses. */
   exportStats: ExportStats | null;
+  /** Batch export queue (M6): jobs run sequentially against project snapshots. */
+  exportJobs: ExportJob[];
+  /** Preview backing-store scale: 1 = full res, lower = faster preview. */
+  previewQuality: number;
+  setPreviewQuality(q: number): void;
   /** Pending AI/rule-based proposals awaiting review. */
   proposals: Proposal[];
   /** Agent workspace: current mode + live run (snapshot updated per event). */
@@ -181,11 +186,25 @@ interface EditorState {
   /** Re-open the autosaved project (media re-resolved from IndexedDB). */
   restoreSession(): Promise<void>;
   exportSession(): void;
+  /** Enqueue an export of the current project (M6 batch queue). */
   exportVideo(): Promise<void>;
+  enqueueExport(): void;
+  clearExportJobs(): void;
   cancelExport(): void;
 }
 
 let clipboard: import("@aiedit/core").Clip[] = [];
+
+/** A queued export of a project snapshot (M6). */
+export interface ExportJob {
+  id: string;
+  label: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  progress: number;
+  error?: string;
+  /** Deep-frozen project copy taken at enqueue time. */
+  project: Project;
+}
 
 /** Measured export instrumentation (P8). */
 export interface ExportStats {
@@ -483,6 +502,8 @@ export const useEditor = create<EditorState>((set, get) => {
     exportProgress: null,
     exportCancel: false,
     exportStats: null,
+    exportJobs: [],
+    previewQuality: 1,
     templates: loadTemplates(),
     proposals: [],
     agentMode: "manual" as const,
@@ -717,6 +738,11 @@ export const useEditor = create<EditorState>((set, get) => {
     },
 
     setPlayer: (player) => set({ player }),
+
+    setPreviewQuality: (q) => {
+      set({ previewQuality: q });
+      get().player?.setQuality(q);
+    },
 
     dispatch: (ops, label) => {
       const s = get();
@@ -1772,54 +1798,22 @@ export const useEditor = create<EditorState>((set, get) => {
     cancelExport: () => set({ exportCancel: true }),
 
     exportVideo: async () => {
-      const s = get();
-      if (s.exportProgress !== null) return;
-      // frame-render path for anything the filter graph can't express exactly
-      // (scenes, adjustment layers, animated transforms, transitions, remaps)
-      if (needsFrameRender(s.project)) return exportFrameRender(get, set);
-      set({ exportProgress: 0, exportCancel: false });
-      const signal: ExportSignal = { get cancelled() { return get().exportCancel; } };
-      try {
-        const project = s.project;
-        // 1. measure text clips (same rasterizer as preview text path)
-        const textDims: Record<string, { w: number; h: number }> = {};
-        const files: Record<string, Uint8Array> = {};
-        for (const track of project.tracks) {
-          for (const clip of track.clips) {
-            if (clip.kind !== "text") continue;
-            const { w, h } = renderTextPng(clip, project.settings.width);
-            textDims[clip.id] = { w, h };
-          }
-        }
-        // 2. plan (needs textDims for overlay placement)
-        const plan = buildExportPlan(project, textDims);
-        // 3. resolve input files
-        for (const inp of plan.inputs) {
-          if (signal.cancelled) throw new ExportCancelledError();
-          if (inp.assetId) {
-            const url = project.assets[inp.assetId]!.sourceUrl;
-            const buf = await (await fetch(url)).arrayBuffer();
-            files[inp.file] = new Uint8Array(buf);
-          } else if (inp.textClipId) {
-            const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === inp.textClipId);
-            if (clip?.kind === "text") {
-              const { png } = renderTextPng(clip, project.settings.width);
-              files[inp.file] = png;
-            }
-          }
-        }
-        // 4. run
-        const runner = new WasmRunner();
-        const out = await runner.run(plan, files, (f) => set({ exportProgress: f }), signal);
-        downloadBlob(new Blob([out as never], { type: "video/mp4" }), `aiedit-${Date.now()}.mp4`);
-      } catch (e) {
-        if (!(e instanceof ExportCancelledError)) {
-          console.error("export failed", e);
-          alert(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
-        }
-      } finally {
-        set({ exportProgress: null, exportCancel: false });
-      }
+      get().enqueueExport();
+    },
+
+    enqueueExport: () => {
+      // snapshot the project so later edits don't affect the running job
+      const project = JSON.parse(JSON.stringify(get().project)) as Project;
+      const job: ExportJob = {
+        id: newId("xjob"), label: `Export ${get().exportJobs.length + 1}`,
+        status: "queued", progress: 0, project,
+      };
+      set({ exportJobs: [...get().exportJobs, job] });
+      void pumpExportQueue(get, set);
+    },
+
+    clearExportJobs: () => {
+      set({ exportJobs: get().exportJobs.filter((j) => j.status === "queued" || j.status === "running") });
     },
 
     newProject: () => {
@@ -1967,6 +1961,104 @@ function renderTextPng(
 }
 
 
+// ---------------------------------------------------------------------------
+// Batch export queue (M6): enqueueExport snapshots the project into a job;
+// jobs run sequentially via pumpExportQueue.
+// ---------------------------------------------------------------------------
+
+function patchExportJob(
+  get: () => EditorState,
+  set: (partial: Partial<EditorState>) => void,
+  id: string,
+  patch: Partial<ExportJob>,
+): void {
+  set({ exportJobs: get().exportJobs.map((j) => (j.id === id ? { ...j, ...patch } : j)) });
+}
+
+let exportPumping = false;
+
+async function pumpExportQueue(
+  get: () => EditorState,
+  set: (partial: Partial<EditorState>) => void,
+): Promise<void> {
+  if (exportPumping) return;
+  exportPumping = true;
+  try {
+    for (;;) {
+      const job = get().exportJobs.find((j) => j.status === "queued");
+      if (!job) break;
+      patchExportJob(get, set, job.id, { status: "running" });
+      set({ exportCancel: false });
+      const onProgress = (f: number) => {
+        set({ exportProgress: f });
+        patchExportJob(get, set, job.id, { progress: f });
+      };
+      try {
+        set({ exportProgress: 0 });
+        // frame-render path for anything the filter graph can't express exactly
+        // (scenes, adjustment layers, animated transforms, transitions, remaps)
+        if (needsFrameRender(job.project)) {
+          await exportFrameRender(get, set, job.project, onProgress);
+        } else {
+          await exportFilterGraph(get, set, job.project, onProgress);
+        }
+        patchExportJob(get, set, job.id, { status: "done", progress: 1 });
+      } catch (e) {
+        patchExportJob(get, set, job.id, {
+          status: e instanceof ExportCancelledError ? "cancelled" : "failed",
+          error: e instanceof Error ? e.message : String(e),
+        });
+        if (!(e instanceof ExportCancelledError)) console.error(`export job ${job.label} failed`, e);
+      } finally {
+        set({ exportProgress: null, exportCancel: false });
+      }
+    }
+  } finally {
+    exportPumping = false;
+  }
+}
+
+/** Filter-graph export: single ffmpeg run over the planned graph. */
+async function exportFilterGraph(
+  get: () => EditorState,
+  set: (partial: Partial<EditorState>) => void,
+  project: Project,
+  onProgress: (f: number) => void,
+): Promise<void> {
+  const signal: ExportSignal = { get cancelled() { return get().exportCancel; } };
+  // 1. measure text clips (same rasterizer as preview text path)
+  const textDims: Record<string, { w: number; h: number }> = {};
+  const files: Record<string, Uint8Array> = {};
+  for (const track of project.tracks) {
+    for (const clip of track.clips) {
+      if (clip.kind !== "text") continue;
+      const { w, h } = renderTextPng(clip, project.settings.width);
+      textDims[clip.id] = { w, h };
+    }
+  }
+  // 2. plan (needs textDims for overlay placement)
+  const plan = buildExportPlan(project, textDims);
+  // 3. resolve input files
+  for (const inp of plan.inputs) {
+    if (signal.cancelled) throw new ExportCancelledError();
+    if (inp.assetId) {
+      const url = project.assets[inp.assetId]!.sourceUrl;
+      const buf = await (await fetch(url)).arrayBuffer();
+      files[inp.file] = new Uint8Array(buf);
+    } else if (inp.textClipId) {
+      const clip = project.tracks.flatMap((t) => t.clips).find((c) => c.id === inp.textClipId);
+      if (clip?.kind === "text") {
+        const { png } = renderTextPng(clip, project.settings.width);
+        files[inp.file] = png;
+      }
+    }
+  }
+  // 4. run
+  const runner = new WasmRunner();
+  const out = await runner.run(plan, files, onProgress, signal);
+  downloadBlob(new Blob([out as never], { type: "video/mp4" }), `aiedit-${Date.now()}.mp4`);
+}
+
 /**
  * Frame-render export (P8): compositor renders frames in ~3s chunks → each
  * chunk streams straight into the ffmpeg FS (concat: protocol in the plan) →
@@ -1977,9 +2069,9 @@ function renderTextPng(
 async function exportFrameRender(
   get: () => EditorState,
   set: (partial: Partial<EditorState>) => void,
+  project: Project,
+  onProgress: (f: number) => void,
 ): Promise<void> {
-  const project = get().project;
-  set({ exportProgress: 0, exportCancel: false });
   const plan = buildFramePlan(project, { chunkFrames: 90 });
   const frameTicks = Math.round(90_000 / plan.fps);
   const signal: ExportSignal = { get cancelled() { return get().exportCancel; } };
@@ -2013,7 +2105,7 @@ async function exportFrameRender(
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         parts.push(bytes);
         framesRendered++;
-        set({ exportProgress: (f / plan.frameCount) * 0.6 });
+        onProgress((f / plan.frameCount) * 0.6);
         if (f % 10 === 0) await new Promise((r) => setTimeout(r, 0)); // yield to UI
       }
       const total = parts.reduce((n, c) => n + c.length, 0);
@@ -2034,7 +2126,7 @@ async function exportFrameRender(
     }
     const argvs = [plan.videoArgv, ...(plan.audioArgv ? [plan.audioArgv] : []), plan.muxArgv];
     const phases = argvs.map((_, i) => (f: number) =>
-      set({ exportProgress: 0.6 + ((i + f) / argvs.length) * 0.4 }));
+      onProgress(0.6 + ((i + f) / argvs.length) * 0.4));
     const runner = new WasmRunner();
     const ffmpegStart = performance.now();
     const out = await runner.runStreamingPhases(argvs, files, stream, plan.outFile, phases, signal);
@@ -2050,14 +2142,11 @@ async function exportFrameRender(
   } catch (e) {
     if (e instanceof ExportCancelledError) {
       set({ exportStats: { framesRendered, avgRenderMs: 0, chunkCount: plan.chunkFiles.length, ffmpegMs: 0, totalMs: Math.round(performance.now() - t0), cancelled: true } });
-    } else {
-      console.error("frame export failed", e);
-      alert(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+    throw e; // job status recorded by pumpExportQueue
   } finally {
     player.dispose();
     cnv.remove();
-    set({ exportProgress: null, exportCancel: false });
   }
 }
 

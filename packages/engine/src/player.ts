@@ -28,6 +28,10 @@ export class PreviewPlayer {
   private maskCanvases = new Map<string, { canvas: HTMLCanvasElement; dirtyFor: string }>();
   private sceneRenderer = new CanvasSceneRenderer();
   private audio = new AudioGraph();
+  /** Project mutation counter — frame cache keys are (version, t). */
+  private version = 0;
+  private frameCache = new Map<string, ImageBitmap>();
+  private static FRAME_CACHE_MAX = 32;
 
   constructor(private canvas: HTMLCanvasElement, project: Project) {
     this.project = project;
@@ -36,12 +40,28 @@ export class PreviewPlayer {
   }
 
   setProject(p: Project): void {
-    // register any new assets
-    for (const a of Object.values(p.assets)) this.pool.registerAsset(a);
+    // register new assets + drop handles whose effective source changed
+    // (proxyUrl swap)
+    this.pool.syncAssets(p.assets);
     // canvas format can change via project.set (agent reframe, template) —
     // the compositor's fit math keys off W/H, keep it in sync
     this.compositor.setFormat(p.settings.width, p.settings.height);
     this.project = p;
+    this.version++;
+    this.clearFrameCache();
+  }
+
+  /** Preview render scale — 1 = full res, lower = faster preview (M6). */
+  setQuality(q: number): void {
+    this.compositor.quality = Math.max(0.1, Math.min(1, q));
+    this.compositor.resizeCanvas();
+    this.clearFrameCache();
+    if (!this.clock.playing) this.renderFrame();
+  }
+
+  private clearFrameCache(): void {
+    for (const bmp of this.frameCache.values()) bmp.close();
+    this.frameCache.clear();
   }
 
   onTick(fn: (t: TimeTicks) => void): () => void {
@@ -95,8 +115,40 @@ export class PreviewPlayer {
   /** Render the current clock time: sync elements + composite. */
   renderFrame(): void {
     const t = this.clock.now();
-    this.renderAt(t);
+    const key = `${this.version}:${t}`;
+    const hit = this.frameCache.get(key);
+    if (hit) {
+      // LRU touch + blit the cached frame instead of re-rendering (M6)
+      this.frameCache.delete(key);
+      this.frameCache.set(key, hit);
+      this.compositor.blit(hit);
+    } else {
+      this.renderAt(t);
+      // cache only settled paused frames — avoid persisting black/pre-decode
+      if (!this.clock.playing && this.mediaSettled()) this.cacheFrame(key);
+    }
     for (const fn of this.listeners) fn(t);
+  }
+
+  /** Readback the just-rendered frame into the (version, t) cache. */
+  private cacheFrame(key: string): void {
+    const src = this.compositor.element;
+    if (!src.width || !src.height) return;
+    // synchronous copy — the WebGL back buffer is only valid within this task
+    const cnv = document.createElement("canvas");
+    cnv.width = src.width;
+    cnv.height = src.height;
+    cnv.getContext("2d")!.drawImage(src, 0, 0);
+    void createImageBitmap(cnv)
+      .then((bmp) => {
+        if (this.frameCache.size >= PreviewPlayer.FRAME_CACHE_MAX) {
+          const oldest = this.frameCache.keys().next().value!;
+          this.frameCache.get(oldest)?.close();
+          this.frameCache.delete(oldest);
+        }
+        this.frameCache.set(key, bmp);
+      })
+      .catch(() => {});
   }
 
   /**
@@ -440,6 +492,7 @@ export class PreviewPlayer {
   dispose(): void {
     cancelAnimationFrame(this.raf);
     this.raf = 0;
+    this.clearFrameCache();
     this.pool.dispose();
   }
 }
