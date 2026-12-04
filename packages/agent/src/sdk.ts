@@ -404,7 +404,10 @@ function elementPatchFor(el: SceneElement, prop: string, value: unknown): import
     case "content": return { content: value as string };
     case "fontSize": return { fontSize: value as number };
     case "color": return { color: value as string };
-    default: return null; // shape geometry (w/h/cornerRadius) has no ElementPatch field yet
+    case "w": return { w: value as number };
+    case "h": return { h: value as number };
+    case "cornerRadius": return { cornerRadius: value as number };
+    default: return null;
   }
 }
 

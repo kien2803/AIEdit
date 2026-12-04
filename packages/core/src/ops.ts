@@ -90,6 +90,10 @@ export interface ElementPatch {
   effects?: EffectInstance[] | null;
   /** Camera element zoom (M7). */
   zoom?: number;
+  /** Shape element geometry (px). */
+  w?: number;
+  h?: number;
+  cornerRadius?: number;
 }
 
 export interface ClipPatch {
@@ -493,7 +497,12 @@ function applyOne(d: Draft<Project>, op: Op): void {
           else el.effects = p.effects as Draft<EffectInstance[]>;
         }
         if (el.kind === "camera" && p.zoom !== undefined) el.zoom = p.zoom;
-        if (el.kind === "shape" && p.fill !== undefined) el.fill = p.fill;
+        if (el.kind === "shape") {
+          if (p.fill !== undefined) el.fill = p.fill;
+          if (p.w !== undefined) el.w = p.w;
+          if (p.h !== undefined) el.h = p.h;
+          if (p.cornerRadius !== undefined) el.cornerRadius = p.cornerRadius;
+        }
         if (el.kind === "text") {
           if (p.content !== undefined) el.content = p.content;
           if (p.fontSize !== undefined) el.style.fontSize = p.fontSize;
@@ -884,7 +893,12 @@ function inverseOf(p: Project, op: Op): Op[] {
         name: el.name, enabled: el.enabled, start: el.start, end: el.end,
         transform: el.transform,
       };
-      if (el.kind === "shape") cur.fill = el.fill;
+      if (el.kind === "shape") {
+        cur.fill = el.fill;
+        cur.w = el.w;
+        cur.h = el.h;
+        cur.cornerRadius = el.cornerRadius ?? 0;
+      }
       if (el.kind === "text") {
         cur.content = el.content;
         cur.fontSize = el.style.fontSize;

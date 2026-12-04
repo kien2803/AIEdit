@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createProject, ticks } from "@aiedit/core";
+import { createProject, makeScene, makeSceneTextElement, ticks } from "@aiedit/core";
+import { critiqueMotion, planMotionRevision } from "../src/critic/critic.js";
+import { ENGINE_CAPABILITIES } from "../src/capabilities.js";
 import { ReferenceLibrary } from "../src/references/library.js";
 import type { MotionReference } from "../src/references/types.js";
 import { CreativeMemory } from "../src/memory/store.js";
@@ -245,5 +247,35 @@ describe("new skills are engine-honest", () => {
       const r = runSkill(s.id, params, ctx);
       expect(r.ok, `skill ${s.id} failed: ${r.ok ? "" : r.error}`).toBe(true);
     }
+  });
+});
+
+describe("critic auto-fixes", () => {
+  it("overlapping texts are separated vertically by element.set", () => {
+    const mk = (id: string, content: string, y: number) => {
+      const el = makeSceneTextElement({ id, content, start: 0, end: 4 * S });
+      el.transform = { static: { x: 0, y, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } };
+      return el;
+    };
+    const scene = makeScene({ id: "s1", duration: 4 * S });
+    scene.elements.push(mk("t1", "HELLO", 0), mk("t2", "WORLD", 0));
+    const critique = critiqueMotion([{ sceneId: "s1", scene }], { width: 1920, height: 1080 });
+    const overlap = critique.issues.find((i) => i.category === "composition");
+    expect(overlap).toBeDefined();
+    expect(overlap!.autoFixable).toBe(true);
+    // the reviser must actually deliver on the autoFixable claim
+    const p = createProject();
+    p.scenes["s1"] = scene;
+    const { ops, skipped } = planMotionRevision(p, critique.issues);
+    expect(skipped.filter((s) => /overlap/i.test(s))).toHaveLength(0);
+    const fix = ops.find((o) => o.type === "element.set" && o.elementId === "t1");
+    expect(fix).toBeDefined();
+    if (fix?.type === "element.set" && fix.patch.transform && "static" in fix.patch.transform) {
+      expect(Math.abs(fix.patch.transform.static.y)).toBeGreaterThan(10); // moved off collision
+    }
+  });
+
+  it("capabilities manifest includes camera — the M7 element kind", () => {
+    expect(ENGINE_CAPABILITIES.elementKinds).toContain("camera");
   });
 });

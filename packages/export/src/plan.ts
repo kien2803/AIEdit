@@ -88,7 +88,7 @@ export function buildExportPlan(
       if (clip.kind === "audio" || clip.kind === "adjustment") continue;
       if (clip.kind === "scene") {
         throw new Error(
-          "export: SceneClip requires the frame-render path (compositor → ffmpeg pipe) — not implemented yet",
+          "export: SceneClip requires the frame-render path — call needsFrameRender() first and use buildFramePlan()",
         );
       }
 

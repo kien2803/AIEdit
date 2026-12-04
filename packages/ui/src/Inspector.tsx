@@ -674,9 +674,19 @@ function ElementInspector({ sceneId, el }: { sceneId: string; el: SceneElement }
       <Num label="Y" value={tr.y} step={1}
         onChange={(v) => set({ transform: { static: { ...tr, y: v } } })} />
       {el.kind === "shape" && (
-        <label className="in-num"><span>Fill</span>
-          <input type="color" value={el.fill} onChange={(e) => set({ fill: e.target.value })} />
-        </label>
+        <>
+          <Num label="W" value={el.w} step={4} min={1}
+            onChange={(v) => set({ w: v })} />
+          <Num label="H" value={el.h} step={4} min={1}
+            onChange={(v) => set({ h: v })} />
+          {el.shape === "rect" && (
+            <Num label="Radius" value={el.cornerRadius ?? 0} step={2} min={0}
+              onChange={(v) => set({ cornerRadius: v })} />
+          )}
+          <label className="in-num"><span>Fill</span>
+            <input type="color" value={el.fill} onChange={(e) => set({ fill: e.target.value })} />
+          </label>
+        </>
       )}
       {el.kind === "text" && (
         <>

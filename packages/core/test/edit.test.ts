@@ -442,4 +442,38 @@ describe("blend modes + motion blur (M7)", () => {
     expect(sh.effects).toHaveLength(1);
     expect(() => applyOps(n2, [{ type: "element.set", sceneId: "s1", elementId: "sh", patch: { blend: "xor" as never } }])).toThrow();
   });
+
+  it("element.set patches shape geometry + inverse restores it", () => {
+    const p = createProject();
+    const scene = {
+      id: "s1", name: "S", duration: sec(5),
+      elements: [
+        {
+          id: "sh", name: "Box", kind: "shape", shape: "rect", fill: "#fff", w: 10, h: 10, cornerRadius: 0, start: 0, end: sec(5), enabled: true,
+          transform: { static: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 } },
+        },
+      ],
+    } as const;
+    const { next } = applyOps(p, [{ type: "scene.upsert", scene: scene as never }]);
+    const { next: n2, inverse } = applyOps(next, [
+      { type: "element.set", sceneId: "s1", elementId: "sh", patch: { w: 200, h: 120, cornerRadius: 8 } },
+    ]);
+    const sh = n2.scenes.s1!.elements[0]!;
+    if (sh.kind !== "shape") throw new Error("not a shape");
+    expect(sh.w).toBe(200);
+    expect(sh.h).toBe(120);
+    expect(sh.cornerRadius).toBe(8);
+    // inverse captured the previous geometry → undo restores it exactly
+    const back = applyOps(n2, inverse).next;
+    const sh2 = back.scenes.s1!.elements[0]!;
+    if (sh2.kind !== "shape") throw new Error("not a shape");
+    expect(sh2.w).toBe(10);
+    expect(sh2.h).toBe(10);
+    expect(sh2.cornerRadius).toBe(0);
+    // geometry fields are ignored on non-shape elements
+    const { next: n3 } = applyOps(n2, [
+      { type: "element.set", sceneId: "s1", elementId: "sh", patch: { w: 50 } },
+    ]);
+    expect(n3.scenes.s1!.elements[0]!.kind === "shape" && (n3.scenes.s1!.elements[0]! as { w: number }).w).toBe(50);
+  });
 });

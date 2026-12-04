@@ -30,6 +30,7 @@ export function resolvePlacement(
   desiredStart: TimeTicks,
   duration: TimeTicks,
 ): TimeTicks | null {
+  if (track.locked) return null; // locked tracks accept no new placement
   const ivs = occupiedIntervals(track, ignoreClipId);
   const fits = (s: TimeTicks) =>
     s >= 0 && !ivs.some((iv) => overlaps(s, s + duration, iv));
@@ -55,6 +56,7 @@ export function resolvePlacement(
  * same track. (Source-media bounds are clamped separately by the caller.)
  */
 export function clampTrimDelta(track: Track, clip: Clip, edge: "in" | "out", delta: TimeTicks): TimeTicks {
+  if (track.locked) return 0; // locked clips can't be retimed
   const ivs = occupiedIntervals(track, clip.id);
   if (edge === "in") {
     const nearestEndBefore = ivs
@@ -78,6 +80,7 @@ export function rippleDeleteOps(tracks: Track[], clipIds: ClipId[]): import("./o
   const ops: import("./ops.js").Op[] = [];
   const idSet = new Set(clipIds);
   for (const track of tracks) {
+    if (track.locked) continue; // locked tracks are untouchable
     const removed = track.clips.filter((c) => idSet.has(c.id)).sort((a, b) => a.start - b.start);
     if (removed.length === 0) continue;
     for (const c of track.clips) {

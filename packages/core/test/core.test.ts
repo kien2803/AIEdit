@@ -234,6 +234,65 @@ describe("placement", () => {
     expect(findClip(next, "c2")!.clip.start).toBe(sec(2));
     expect(findClip(next, "c3")!.clip.start).toBe(sec(6));
   });
+
+  it("locked tracks reject placement, trim and ripple ops", async () => {
+    const { resolvePlacement, clampTrimDelta, rippleDeleteOps, applyOps, createTrack, makeVideoClip } = await import("../src/index.js");
+    const { p } = fixtureProject();
+    const t2 = { ...createTrack("video", "V2", "t2"), locked: true };
+    const c1 = makeVideoClip({ id: "c1", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(4) });
+    const cur = applyOps(p, [
+      { type: "track.add", track: t2 },
+      { type: "clip.add", trackId: "t2", clip: c1 },
+    ]).next;
+    const track = cur.tracks.find((t) => t.id === "t2")!;
+    expect(track.locked).toBe(true);
+    // no placement on a locked track — even into free space
+    expect(resolvePlacement(track, undefined, sec(6), sec(2))).toBeNull();
+    // trims are clamped to zero on locked tracks
+    expect(clampTrimDelta(track, track.clips[0]!, "out", sec(2))).toBe(0);
+    // ripple delete skips locked tracks entirely
+    expect(rippleDeleteOps(cur.tracks, ["c1"])).toHaveLength(0);
+  });
+});
+
+describe("text animator units", () => {
+  it("wordUnitIndex maps each char to its word — spaces ride the prior word", async () => {
+    const { wordUnitIndex } = await import("../src/index.js");
+    const { unitOf, count } = wordUnitIndex([..."hello world"]);
+    expect(count).toBe(2);
+    // "hello" -> word 0, " " -> word 0, "world" -> word 1
+    expect(unitOf).toEqual([0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]);
+    // a words-selector u must stay within [0,1] for every char
+    for (const idx of unitOf) {
+      const u = count <= 1 ? 0 : idx / (count - 1);
+      expect(u).toBeGreaterThanOrEqual(0);
+      expect(u).toBeLessThanOrEqual(1);
+    }
+    const multi = wordUnitIndex([..."a  b   c"]);
+    expect(multi.count).toBe(3);
+    expect(multi.unitOf).toEqual([0, 0, 0, 1, 1, 1, 1, 2]);
+  });
+});
+
+describe("lint: scene element effects", () => {
+  it("flags compositor-only effects on elements as unsupported", async () => {
+    const { lintProject, createProject, makeScene, makeShapeElement } = await import("../src/index.js");
+    const p = createProject();
+    const scene = makeScene({ id: "sc1", duration: sec(4) });
+    const el = makeShapeElement({ id: "sh1" });
+    el.effects = [
+      { id: "fx1", type: "style.vignette", enabled: true, params: { amount: 0.5 } },
+      { id: "fx2", type: "color.basic", enabled: true, params: { contrast: 1.2 } },
+      { id: "fx3", type: "ghost.effect", enabled: true, params: {} },
+    ];
+    scene.elements.push(el);
+    p.scenes["sc1"] = scene;
+    const issues = lintProject(p, { knownEffects: ["style.vignette", "color.basic"] });
+    const els = issues.filter((i) => i.elementId === "sh1");
+    expect(els.some((i) => i.severity === "warn" && /vignette/.test(i.message))).toBe(true);
+    expect(els.some((i) => i.severity === "error" && /ghost\.effect/.test(i.message))).toBe(true);
+    expect(els.some((i) => /color\.basic/.test(i.message))).toBe(false); // CSS-expressible — silent
+  });
 });
 
 describe("model v2: keyframes, scenes, timeRemap", () => {

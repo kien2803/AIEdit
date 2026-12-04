@@ -162,28 +162,30 @@ export class Orchestrator {
       const planErr = validatePlan(ctx.getProject(), plan);
       if (planErr) return finish("failed", `invalid plan: ${planErr}`);
 
-      // ---------- EXECUTE → REVIEW → REVISE loop ----------
-      let aiTrackIds: string[] = [];
-      for (;;) {
-        await this.gate(run);
-        this.setStatus(run, "executing");
-        const compiled = planToOps(ctx.getProject(), plan);
-        aiTrackIds = compiled.trackIds;
-        for (const w of compiled.warnings) this.emit(run, "note", w);
-        const check = validateOps(ctx.getProject(), compiled.ops);
-        if (!check.ok) {
-          return finish("failed", `compiled ops invalid: ${check.issues[0]?.message}`);
-        }
-        const applied = ctx.applyOps(compiled.ops, `agent:${goal.slice(0, 40)}`, mode);
-        run.appliedBatches.push(`batch:${run.iterations}:${applied.applied}`);
-        this.emit(run, "ops", mode === "assist"
-          ? `proposed ${applied.applied} ops for review`
-          : `applied ${applied.applied} ops (${plan.segments.length} segments, ${plan.captions.length} captions)`);
-        if (mode === "assist") {
-          this.emit(run, "decision", "Assist mode — ops are proposals; approve them in the Proposals bar.");
-          return finish("needs_user_input");
-        }
+      // ---------- EXECUTING (once — revisions fix in place, never recompile
+      // or re-apply the program; re-running planToOps would mint new tracks +
+      // duplicate every clip) ----------
+      await this.gate(run);
+      this.setStatus(run, "executing");
+      const compiled = planToOps(ctx.getProject(), plan);
+      const aiTrackIds = compiled.trackIds;
+      for (const w of compiled.warnings) this.emit(run, "note", w);
+      const check = validateOps(ctx.getProject(), compiled.ops);
+      if (!check.ok) {
+        return finish("failed", `compiled ops invalid: ${check.issues[0]?.message}`);
+      }
+      const applied = ctx.applyOps(compiled.ops, `agent:${goal.slice(0, 40)}`, mode);
+      run.appliedBatches.push(`batch:${run.iterations}:${applied.applied}`);
+      this.emit(run, "ops", mode === "assist"
+        ? `proposed ${applied.applied} ops for review`
+        : `applied ${applied.applied} ops (${plan.segments.length} segments, ${plan.captions.length} captions)`);
+      if (mode === "assist") {
+        this.emit(run, "decision", "Assist mode — ops are proposals; approve them in the Proposals bar.");
+        return finish("needs_user_input");
+      }
 
+      // ---------- REVIEW → REVISE loop ----------
+      for (;;) {
         // ---------- REVIEWING ----------
         await this.gate(run);
         this.setStatus(run, "reviewing");
@@ -268,19 +270,21 @@ export class Orchestrator {
       if (!check.ok) return finish("failed", `compiled ops invalid: ${check.issues[0]?.message}`);
       for (const w of compiled.warnings) this.emit(run, "note", w);
 
-      // ---------- EXECUTE → CRITIQUE → REVISE loop ----------
+      // ---------- EXECUTING (once — see note in start()) ----------
+      await this.gate(run);
+      this.setStatus(run, "executing");
+      const applied = ctx.applyOps(compiled.ops, `motion:${brief.slice(0, 40)}`, mode);
+      run.appliedBatches.push(`batch:${run.iterations}:${applied.applied}`);
+      this.emit(run, "ops", mode === "assist"
+        ? `proposed ${applied.applied} ops for review`
+        : `applied ${applied.applied} ops (${compiled.sceneIds.length} scenes)`);
+      if (mode === "assist") {
+        this.emit(run, "decision", "Assist mode — ops are proposals; approve them in the Proposals bar.");
+        return finish("needs_user_input");
+      }
+
+      // ---------- CRITIQUE → REVISE loop ----------
       for (;;) {
-        await this.gate(run);
-        this.setStatus(run, "executing");
-        const applied = ctx.applyOps(compiled.ops, `motion:${brief.slice(0, 40)}`, mode);
-        run.appliedBatches.push(`batch:${run.iterations}:${applied.applied}`);
-        this.emit(run, "ops", mode === "assist"
-          ? `proposed ${applied.applied} ops for review`
-          : `applied ${applied.applied} ops (${compiled.sceneIds.length} scenes)`);
-        if (mode === "assist") {
-          this.emit(run, "decision", "Assist mode — ops are proposals; approve them in the Proposals bar.");
-          return finish("needs_user_input");
-        }
 
         // ---------- ARTISTIC CRITIQUE ----------
         await this.gate(run);

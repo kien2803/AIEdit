@@ -1,6 +1,6 @@
 import React, { useRef, useState } from "react";
 import type { SceneElement, TimeTicks, Transform } from "@aiedit/core";
-import { findClip, sample, setKey, staticOf, ticks } from "@aiedit/core";
+import { findClip, sample, sceneTimeAt, setKey, staticOf, ticks } from "@aiedit/core";
 import { useEditor } from "./store.js";
 
 /** Element bounding box in project coords (center-origin transform applied). */
@@ -34,7 +34,9 @@ export function SceneOverlay(): React.ReactElement | null {
   const scene = project.scenes[loc.clip.sceneId];
   if (!scene) return null;
 
-  const sceneT = playhead - loc.clip.start;
+  // scene-local playhead — speed/loop/pingpong/freeze all apply here so the
+  // boxes track what the renderer actually draws
+  const sceneT = sceneTimeAt(loc.clip, playhead, scene.duration);
   const { width: W, height: H } = project.settings;
 
   const toProject = (clientX: number, clientY: number) => {

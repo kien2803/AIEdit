@@ -29,6 +29,11 @@ export interface LintIssue {
 
 const KNOWN_EASES = new Set(["linear", "hold", "bezier", "spring"]);
 
+/** Effect types the Canvas2D scene renderer can express via ctx.filter —
+ *  wheels/curves/LUT/chroma/sharpen/vignette are compositor-only and are
+ *  silently dropped on scene elements, so lint must surface that. */
+const ELEMENT_CSS_EFFECTS = new Set(["color.basic", "style.grayscale", "color.hsl"]);
+
 function lintKeyframed(k: Keyframed<Transform>, window: TimeTicks, out: LintIssue[], where: { clipId?: string; elementId?: string }): void {
   if ("static" in k) return;
   let prev = -1;
@@ -52,7 +57,7 @@ function lintKeyframed(k: Keyframed<Transform>, window: TimeTicks, out: LintIssu
   }
 }
 
-function lintElements(scene: Scene, els: SceneElement[], out: LintIssue[], path: string): void {
+function lintElements(scene: Scene, els: SceneElement[], out: LintIssue[], path: string, opts: { knownEffects?: readonly string[] }): void {
   for (const el of els) {
     const tag = `${path}/${el.id}`;
     if (el.start >= el.end) {
@@ -62,7 +67,15 @@ function lintElements(scene: Scene, els: SceneElement[], out: LintIssue[], path:
       out.push({ category: "overflow", severity: "warn", message: `element "${el.name}" ends ${el.end - scene.duration} ticks past scene duration`, elementId: el.id });
     }
     lintKeyframed(el.transform, el.end - el.start, out, { elementId: el.id });
-    if (el.kind === "group") lintElements(scene, el.elements, out, tag);
+    for (const fx of el.effects ?? []) {
+      if (!fx.enabled) continue;
+      if (opts.knownEffects && !opts.knownEffects.includes(fx.type)) {
+        out.push({ category: "unsupported", severity: "error", message: `element "${el.name}": unknown effect "${fx.type}"`, elementId: el.id });
+      } else if (!ELEMENT_CSS_EFFECTS.has(fx.type)) {
+        out.push({ category: "unsupported", severity: "warn", message: `element "${el.name}": effect "${fx.type}" can't render on scene elements (compositor-only) — ignored in preview`, elementId: el.id });
+      }
+    }
+    if (el.kind === "group") lintElements(scene, el.elements, out, tag, opts);
   }
 }
 
@@ -127,7 +140,7 @@ export function lintProject(p: Project, opts: { knownEffects?: readonly string[]
 
   for (const scene of Object.values(p.scenes)) {
     if (scene.duration <= 0) out.push({ category: "timing", severity: "error", message: `scene ${scene.id} has no duration` });
-    lintElements(scene, scene.elements, out, scene.id);
+    lintElements(scene, scene.elements, out, scene.id, opts);
   }
 
   for (const track of p.tracks) {

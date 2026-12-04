@@ -196,6 +196,28 @@ export function planMotionRevision(
     const el = scene?.elements.find((e) => e.id === issue.elementId);
     if (!el) { skipped.push(`element ${issue.elementId} not found`); continue; }
 
+    if (issue.category === "composition" && el.kind === "text") {
+      // vertical separation: shift this text away from the nearest same-x
+      // text visible at the issue's sampled time (whole-track shift so a
+      // keyframed entrance keeps its motion)
+      const at = (issue.at ?? el.start) as TimeTicks;
+      const tr = posAt(el, at);
+      const halfH = textHalfHeight(el);
+      const conflict = scene!.elements
+        .filter((o) => o !== el && o.enabled && o.kind === "text" && at >= o.start && at < o.end)
+        .map((o) => ({ o, tr: posAt(o, at) }))
+        .filter((x) => Math.abs(x.tr.x - tr.x) < 1)
+        .sort((x, y) => Math.abs(x.tr.y - tr.y) - Math.abs(y.tr.y - tr.y))[0];
+      if (!conflict) { skipped.push(issue.message); continue; }
+      const need = (halfH + textHalfHeight(conflict.o)) * 0.8 + 4;
+      const delta = (tr.y >= conflict.tr.y ? 1 : -1) * Math.max(0, need - Math.abs(conflict.tr.y - tr.y));
+      if (delta === 0) { skipped.push(issue.message); continue; }
+      const transform = "keys" in el.transform
+        ? { keys: el.transform.keys.map((k) => ({ ...k, value: { ...k.value, y: k.value.y + delta } })) }
+        : { static: { ...el.transform.static, y: el.transform.static.y + delta } };
+      ops.push({ type: "element.set", sceneId: issue.sceneId, elementId: el.id, patch: { transform } });
+      continue;
+    }
     if (issue.category === "easing" && "keys" in el.transform) {
       const tf = el.transform;
       const keys = tf.keys.map((k, i) =>

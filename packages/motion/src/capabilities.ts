@@ -26,7 +26,7 @@ export interface EngineCapabilities {
 }
 
 export const ENGINE_CAPABILITIES: EngineCapabilities = {
-  elementKinds: ["shape", "text", "footage", "group", "emitter"],
+  elementKinds: ["shape", "text", "footage", "group", "emitter", "camera"],
   textAnimatorSelectors: ["chars", "words"],
   shapeKinds: ["rect", "ellipse"],
   easeKinds: ["linear", "hold", "bezier", "spring"],

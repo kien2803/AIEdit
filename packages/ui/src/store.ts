@@ -1378,8 +1378,8 @@ export const useEditor = create<EditorState>((set, get) => {
       const t = s.playhead;
       const ops: Op[] = [];
       const targets = s.selection.length
-        ? s.project.tracks.flatMap((tr) => tr.clips.filter((c) => s.selection.includes(c.id)))
-        : s.project.tracks.flatMap((tr) => tr.clips);
+        ? s.project.tracks.flatMap((tr) => tr.locked ? [] : tr.clips.filter((c) => s.selection.includes(c.id)))
+        : s.project.tracks.flatMap((tr) => tr.locked ? [] : tr.clips);
       for (const c of targets) {
         if (c.start < t && t < c.start + c.duration) {
           ops.push({ type: "clip.split", clipId: c.id, at: t });
@@ -1706,7 +1706,13 @@ export const useEditor = create<EditorState>((set, get) => {
 
     deleteSelected: (ripple = false) => {
       const s = get();
-      const ids = expandLinked(s.project, s.selection);
+      // locked tracks are untouchable — selection on them is ignored
+      const unlocked = new Set(s.project.tracks.filter((t) => !t.locked).map((t) => t.id));
+      const ids = expandLinked(s.project, s.selection)
+        .filter((id) => {
+          const loc = findClip(s.project, id);
+          return loc && unlocked.has(loc.track.id);
+        });
       const ops = ripple
         ? rippleDeleteOps(s.project.tracks, ids)
         : (ids.map((id) => ({ type: "clip.remove", clipId: id })) as Op[]);

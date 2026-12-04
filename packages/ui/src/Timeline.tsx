@@ -107,7 +107,7 @@ export function Timeline(): React.ReactElement {
     e.stopPropagation();
     const t = toTime(e.clientX);
     if (tool === "blade") {
-      dispatch([{ type: "clip.split", clipId: clip.id, at: t }], "split");
+      if (!track.locked) dispatch([{ type: "clip.split", clipId: clip.id, at: t }], "split");
       return;
     }
     if (e.shiftKey) {
@@ -115,6 +115,7 @@ export function Timeline(): React.ReactElement {
     } else if (!selection.includes(clip.id)) {
       select([clip.id]);
     }
+    if (track.locked) return; // selectable, not draggable
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const edgeZone = 8;
     if (e.clientX - rect.left < edgeZone) {

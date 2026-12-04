@@ -1,5 +1,5 @@
 import type { EffectInstance, Project, Scene, SceneElement, TimeTicks } from "@aiedit/core";
-import { sample, ticks, sourceTimeAt } from "@aiedit/core";
+import { sample, ticks, sourceTimeAt, wordUnitIndex } from "@aiedit/core";
 import type { FootageElement } from "@aiedit/core";
 import { rasterizeMask } from "./mask.js";
 import { uniformsFor } from "./effects.js";
@@ -146,11 +146,17 @@ export class CanvasSceneRenderer implements SceneRenderer {
           let cx = el.style.align === "center" ? -total / 2 : el.style.align === "right" ? -total : 0;
           const dur = Math.max(1, el.end - el.start);
           const nt = local / dur;
+          // per-char unit index for the "words" selector (core helper —
+          // words animate whole-word-at-a-time, spaces ride the prior word)
+          const words = el.animators.some((a) => a.selector === "words")
+            ? wordUnitIndex(chars)
+            : null;
           for (let i = 0; i < n; i++) {
             let alpha = 1, dx = 0, dy = 0, rot = 0, sc = 1;
             for (const an of el.animators) {
-              const units = an.selector === "chars" ? n : content.split(/\s+/).length;
-              const u = units <= 1 ? 0 : i / (units - 1);
+              const units = an.selector === "chars" ? n : words!.count;
+              const idx = an.selector === "chars" ? i : words!.unitOf[i]!;
+              const u = units <= 1 ? 0 : idx / (units - 1);
               const span = (an.range[1] - an.range[0]) || 1e-6;
               const p = Math.max(0, Math.min(1, (nt - (an.range[0] + u * span * 0.75)) / (span * 0.25)));
               if (an.animate.opacity !== undefined) alpha *= Math.min(alpha, p + an.animate.opacity * (1 - p));

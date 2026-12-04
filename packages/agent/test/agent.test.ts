@@ -338,6 +338,34 @@ describe("Orchestrator end-to-end", () => {
     expect(tTrack && tTrack.clips.length).toBeGreaterThan(0);
   });
 
+  it("revision fixes in place — never re-compiles or re-applies the program", async () => {
+    // Plan deliberately overruns its target (8s of footage for a 4s goal) so
+    // review flags "overrun" → planRevision emits a trim → ONE revision.
+    // Regression: the old loop re-ran planToOps+applyOps each iteration,
+    // duplicating the whole program on new AI tracks.
+    const p = projectWithAssets(["v1"]);
+    const { ctx, dispatcher } = makeCtx(p, {});
+    const fixedPlan: EditingPlan = {
+      goal: "g", format: { width: 1920, height: 1080, durationTicks: 4 * S },
+      style: "calm",
+      segments: [{ purpose: "main", assetId: "v1", sourceIn: 0, sourceOut: 8 * S }],
+      captions: [], audio: {}, transitionTicks: 0,
+      rationale: "fixed",
+    };
+    const orch = new Orchestrator({
+      ctx,
+      planner: { id: "fixed", plan: () => Promise.resolve(fixedPlan) },
+    });
+    const run = await orch.start("make a 4s video", "autopilot");
+    expect(run.status).toBe("completed");
+    expect(run.iterations).toBe(1); // revision did happen — regression path exercised
+    const aiTracks = dispatcher.project.tracks.filter((t) => t.name.startsWith("AI-"));
+    expect(aiTracks).toHaveLength(2); // vA + vB, once — not re-created per iteration
+    const clips = aiTracks.flatMap((t) => t.clips);
+    expect(clips).toHaveLength(1); // program applied once, not duplicated
+    expect(clips[0]!.duration).toBe(4 * S); // the revision trim landed
+  });
+
   it("assist: proposes ops instead of applying → needs_user_input", async () => {
     const { orch, dispatcher, proposals } = setup("assist");
     const run = await orch.start("make a 8s video", "assist");

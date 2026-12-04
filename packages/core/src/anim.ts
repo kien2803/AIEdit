@@ -112,3 +112,19 @@ export function removeKey<T>(k: Keyframed<T>, at: TimeTicks): { keys: Keyframe<T
   if (keys.length === 0) throw new Error("cannot remove the last keyframe");
   return { keys };
 }
+
+/**
+ * Unit indices for the "words" text-animator selector: which whitespace-
+ * delimited word owns each char. Spaces ride with the preceding word (or the
+ * first word when leading). For the "chars" selector the unit index is the
+ * char index itself — no helper needed.
+ */
+export function wordUnitIndex(chars: string[]): { unitOf: number[]; count: number } {
+  const unitOf = new Array<number>(chars.length);
+  let wi = -1;
+  for (let i = 0; i < chars.length; i++) {
+    if (!/\s/.test(chars[i]!) && (i === 0 || /\s/.test(chars[i - 1]!))) wi++;
+    unitOf[i] = Math.max(0, wi);
+  }
+  return { unitOf, count: wi + 1 || 1 };
+}
