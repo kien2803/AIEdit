@@ -50,6 +50,12 @@ export function AgentPanel(): React.ReactElement {
   const cancelAgent = useEditor((s) => s.cancelAgent);
   const llm = useEditor((s) => s.llm);
   const dispatch = useEditor((s) => s.dispatch);
+  const skillPacks = useEditor((s) => s.skillPacks);
+  const activeSkillPackId = useEditor((s) => s.activeSkillPackId);
+  const setActiveSkillPack = useEditor((s) => s.setActiveSkillPack);
+  const importSkillPack = useEditor((s) => s.importSkillPack);
+  const exportSkillPack = useEditor((s) => s.exportSkillPack);
+  const packFileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const running = busy && run && run.status !== "paused";
@@ -141,6 +147,47 @@ export function AgentPanel(): React.ReactElement {
               {m === "manual" ? "Manual" : m === "assist" ? "Assist" : "Autopilot"}
             </button>
           ))}
+        </div>
+        <div className="ag-packs">
+          <select
+            value={activeSkillPackId ?? ""}
+            onChange={(e) => setActiveSkillPack(e.target.value || null)}
+            title="Skill pack steers the Director: palette, type, transitions, pacing, allowed skills"
+          >
+            <option value="">No skill pack</option>
+            {skillPacks.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <button onClick={() => packFileRef.current?.click()} title="Import a .skillpack.json">Import</button>
+          {activeSkillPackId && (
+            <button
+              title="Download the active pack as JSON"
+              onClick={() => {
+                const json = exportSkillPack(activeSkillPackId);
+                if (!json) return;
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+                a.download = `${activeSkillPackId}.skillpack.json`;
+                a.click();
+                URL.revokeObjectURL(a.href);
+              }}
+            >Export</button>
+          )}
+          <input
+            ref={packFileRef} type="file" accept=".json,application/json" hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (!f) return;
+              void f.text().then((text) => {
+                const err = importSkillPack(text);
+                setMsgs((m) => [...m, {
+                  role: "ai",
+                  text: err ? `Skill pack rejected: ${err}` : `Skill pack "${f.name}" installed and selected.`,
+                }]);
+                scrollDown();
+              });
+            }}
+          />
         </div>
         {snapshots.length > 0 && !busy && (
           <details className="ag-block">

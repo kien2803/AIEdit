@@ -1,4 +1,4 @@
-import type { EffectInstance, Project, Scene, SceneElement, TimeTicks } from "@aiedit/core";
+import type { EffectInstance, LinearGradient, Project, Scene, SceneElement, TimeTicks } from "@aiedit/core";
 import { sample, ticks, sourceTimeAt, wordUnitIndex } from "@aiedit/core";
 import type { FootageElement } from "@aiedit/core";
 import { rasterizeMask } from "./mask.js";
@@ -30,6 +30,22 @@ function cssFilterFor(effects: EffectInstance[]): string {
   if (u.satShift) parts.push(`saturate(${(1 + u.satShift).toFixed(3)})`);
   if (u.lightShift) parts.push(`brightness(${(1 + u.lightShift).toFixed(3)})`);
   return parts.join(" ") || "none";
+}
+
+/**
+ * LinearGradient → CanvasGradient in element space — the axis runs through
+ * the element centre at `angle` and is long enough to cover the diagonal,
+ * so any angle spans the full w×h box.
+ */
+function gradientFill(ctx: CanvasRenderingContext2D, g: LinearGradient, w: number, h: number): CanvasGradient {
+  const dx = Math.cos(g.angle), dy = Math.sin(g.angle);
+  const half = (Math.abs(dx) * w + Math.abs(dy) * h) / 2;
+  const grad = ctx.createLinearGradient(-dx * half, -dy * half, dx * half, dy * half);
+  const stops = g.stops.length ? g.stops : [{ at: 0, color: "#000" }, { at: 1, color: "#000" }];
+  for (const s of [...stops].sort((a, b) => a.at - b.at)) {
+    grad.addColorStop(Math.max(0, Math.min(1, s.at)), s.color);
+  }
+  return grad;
 }
 
 /**
@@ -111,7 +127,9 @@ export class CanvasSceneRenderer implements SceneRenderer {
     switch (el.kind) {
       case "shape": {
         const w = num("w", el.w), h = num("h", el.h), r = num("cornerRadius", el.cornerRadius ?? 0);
-        out.fillStyle = str("fill", el.fill);
+        out.fillStyle = el.gradient
+          ? gradientFill(out, el.gradient, w, h)
+          : str("fill", el.fill);
         if (el.shape === "rect") {
           if (r > 0) {
             out.beginPath();

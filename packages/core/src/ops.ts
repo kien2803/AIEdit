@@ -1,6 +1,6 @@
 import { produce, type Draft } from "immer";
 import type {
-  AdjustmentClip, AudioClip, AudioFx, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, Marker, Mask, MediaAsset,
+  AdjustmentClip, AudioClip, AudioFx, Clip, ClipId, CropRect, EffectInstance, EaseSpec, Keyframed, LinearGradient, Marker, Mask, MediaAsset,
   Project, Scene, SceneClip, SceneElement, SceneId, SceneTextElement, ShapeElement, TextClip,
   TextStyle, Track, TrackId, TrackTransition, Transform, VideoClip,
 } from "./model.js";
@@ -94,6 +94,10 @@ export interface ElementPatch {
   w?: number;
   h?: number;
   cornerRadius?: number;
+  /** Shape gradient fill (replaces flat `fill` when set); null clears. */
+  gradient?: LinearGradient | null;
+  /** Element lock flag. */
+  locked?: boolean;
 }
 
 export interface ClipPatch {
@@ -484,6 +488,10 @@ function applyOne(d: Draft<Project>, op: Op): void {
         if (p.start !== undefined) el.start = p.start;
         if (p.end !== undefined) el.end = p.end;
         if (p.transform !== undefined) el.transform = p.transform as never;
+        if (p.locked !== undefined) {
+          if (p.locked) el.locked = true;
+          else delete el.locked;
+        }
         if (p.mask !== undefined) {
           if (p.mask === null) delete el.mask;
           else el.mask = p.mask as Draft<Mask>;
@@ -502,6 +510,10 @@ function applyOne(d: Draft<Project>, op: Op): void {
           if (p.w !== undefined) el.w = p.w;
           if (p.h !== undefined) el.h = p.h;
           if (p.cornerRadius !== undefined) el.cornerRadius = p.cornerRadius;
+          if (p.gradient !== undefined) {
+            if (p.gradient === null) delete el.gradient;
+            else el.gradient = p.gradient as Draft<LinearGradient>;
+          }
         }
         if (el.kind === "text") {
           if (p.content !== undefined) el.content = p.content;
@@ -891,13 +903,14 @@ function inverseOf(p: Project, op: Op): Op[] {
       if (!el) return [];
       const cur: ElementPatch = {
         name: el.name, enabled: el.enabled, start: el.start, end: el.end,
-        transform: el.transform,
+        transform: el.transform, locked: el.locked ?? false,
       };
       if (el.kind === "shape") {
         cur.fill = el.fill;
         cur.w = el.w;
         cur.h = el.h;
         cur.cornerRadius = el.cornerRadius ?? 0;
+        cur.gradient = el.gradient ?? null; // null → undo clears it
       }
       if (el.kind === "text") {
         cur.content = el.content;
@@ -1108,6 +1121,11 @@ export function makeShapeElement(input: Partial<ShapeElement> & { shape?: ShapeE
     transform: input.transform ?? { static: { ...DEFAULT_TRANSFORM } },
     enabled: input.enabled ?? true,
     ...(input.cornerRadius !== undefined ? { cornerRadius: input.cornerRadius } : {}),
+    ...(input.gradient !== undefined ? { gradient: input.gradient } : {}),
+    ...(input.locked !== undefined ? { locked: input.locked } : {}),
+    ...(input.mask !== undefined ? { mask: input.mask } : {}),
+    ...(input.blend !== undefined ? { blend: input.blend } : {}),
+    ...(input.effects !== undefined ? { effects: input.effects } : {}),
   };
 }
 
@@ -1122,6 +1140,11 @@ export function makeSceneTextElement(input: Partial<SceneTextElement> & { conten
     style: input.style ?? { fontFamily: "sans-serif", fontSize: 96, color: "#ffffff", align: "center" },
     transform: input.transform ?? { static: { ...DEFAULT_TRANSFORM } },
     enabled: input.enabled ?? true,
+    ...(input.animators !== undefined ? { animators: input.animators } : {}),
+    ...(input.locked !== undefined ? { locked: input.locked } : {}),
+    ...(input.mask !== undefined ? { mask: input.mask } : {}),
+    ...(input.blend !== undefined ? { blend: input.blend } : {}),
+    ...(input.effects !== undefined ? { effects: input.effects } : {}),
   };
 }
 

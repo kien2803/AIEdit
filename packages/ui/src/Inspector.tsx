@@ -1,6 +1,6 @@
 import React from "react";
 import type { AudioClip, AudioFx, Clip, ClipKeyField, CropRect, Mask, SceneClip, SceneElement, TrackTransition, Transform, VideoClip } from "@aiedit/core";
-import { BLEND_MODES, clipEnd, findClip, freezeClipOps, sample, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
+import { BLEND_MODES, clipEnd, findClip, freezeClipOps, sample, sec, staticOf, ticks, findElementIn, getPropSpec, propsForTarget, TRANSITION_PRESENTATIONS, TRANSITION_TIMINGS } from "@aiedit/core";
 import { EFFECT_REGISTRY, makeEffect, parseCubeLut } from "@aiedit/engine";
 import { newId } from "@aiedit/core";
 import { useEditor } from "./store.js";
@@ -669,10 +669,40 @@ function ElementInspector({ sceneId, el }: { sceneId: string; el: SceneElement }
     dispatch([{ type: "element.set", sceneId, elementId: el.id, patch }], "edit element");
   return (
     <div style={{ marginTop: 8 }}>
+      <label className="in-num"><span>Name</span>
+        <input type="text" value={el.name}
+          onChange={(e) => set({ name: e.target.value })} />
+      </label>
+      <label className="in-num"><span>Enabled</span>
+        <input type="checkbox" checked={el.enabled}
+          onChange={(e) => set({ enabled: e.target.checked })} />
+      </label>
+      <Num label="Start" value={ticks.toSeconds(el.start)} step={0.1} min={0}
+        onChange={(v) => set({ start: sec(Math.max(0, Math.min(v, ticks.toSeconds(el.end) - 0.01))) })} />
+      <Num label="End" value={ticks.toSeconds(el.end)} step={0.1} min={0.1}
+        onChange={(v) => set({ end: sec(Math.max(v, ticks.toSeconds(el.start) + 0.01)) })} />
       <Num label="X" value={tr.x} step={1}
         onChange={(v) => set({ transform: { static: { ...tr, x: v } } })} />
       <Num label="Y" value={tr.y} step={1}
         onChange={(v) => set({ transform: { static: { ...tr, y: v } } })} />
+      <label className="in-num"><span>Locked</span>
+        <input type="checkbox" checked={el.locked ?? false}
+          onChange={(e) => set({ locked: e.target.checked })} />
+      </label>
+      <button
+        className="in-dup"
+        title="Duplicate this element (nudged +24px)"
+        onClick={() => {
+          const clone = JSON.parse(JSON.stringify(el)) as SceneElement;
+          clone.id = newId("el");
+          clone.name = `${el.name} copy`;
+          if ("static" in clone.transform) {
+            clone.transform.static.x += 24;
+            clone.transform.static.y += 24;
+          }
+          dispatch([{ type: "element.add", sceneId, element: clone }], "duplicate element");
+        }}
+      >Duplicate</button>
       {el.kind === "shape" && (
         <>
           <Num label="W" value={el.w} step={4} min={1}

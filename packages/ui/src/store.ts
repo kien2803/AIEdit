@@ -5,7 +5,7 @@ import {
   exportSessionLog, makeAudioClip, makeVideoClip, makeTextClip,
   findClip, makeScene, makeSceneClip, makeShapeElement, makeSceneTextElement,
   makeAdjustmentClip, newId, resolvePlacement, rippleDeleteOps, sec, serializeProject,
-  timelineEnd, ticks, validateOps, AI_ALLOWED_OPS,
+  timelineEnd, ticks, validateOps, AI_ALLOWED_OPS, lockedOpViolations,
   expandLinked, rollEditOps, slideEditOps, slipEditOps, freezeClipOps,
 } from "@aiedit/core";
 import { PreviewPlayer } from "@aiedit/engine";
@@ -26,6 +26,7 @@ import {
   type AgentContext, type AgentMode, type AgentRun, type ModelClient,
 } from "@aiedit/agent";
 import { CreativeMemory, type PreferenceProfile } from "@aiedit/motion";
+import { parseSkillPack, validateSkillPack, serializeSkillPack, type SkillPack } from "@aiedit/motion";
 import {
   duckUnderOps, findPreset, getVoiceProvider, idbKey, insertOpsFor, listVoiceProviders,
   loadRegistry, loopFillOps, mediaAssetIdFor, paramValues, persistRegistry, speechWindows,
@@ -171,6 +172,15 @@ interface EditorState {
   memoryProfile: PreferenceProfile;
   /** Forget all learned preferences. */
   resetCreativeMemory(): void;
+  /** Imported portable SkillPacks (aiedit.skillpack v1) + the active selection. */
+  skillPacks: SkillPack[];
+  activeSkillPackId: string | null;
+  /** Import + validate a pack JSON document. Returns error string on failure. */
+  importSkillPack(json: string): string | null;
+  /** Select which pack steers the Director (null = none). */
+  setActiveSkillPack(id: string | null): void;
+  /** Serialize a pack for download/sharing. */
+  exportSkillPack(id: string): string | null;
   pauseAgent(): void;
   resumeAgent(): void;
   cancelAgent(): void;
@@ -219,6 +229,21 @@ export interface ExportStats {
 
 const AUTOSAVE_KEY = "aiedit.autosave.v1";
 const MEMORY_KEY = "aiedit.creative-memory.v1";
+const SKILLPACKS_KEY = "aiedit.skillpacks.v1";
+
+/** Portable skill packs — persisted independently of the project doc. */
+const savedSkillPacks = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SKILLPACKS_KEY) ?? "null") as
+      { packs?: unknown[]; activeId?: string | null } | null;
+    const packs = (raw?.packs ?? []).map((p) => validateSkillPack(p))
+      .filter((r): r is { ok: true; pack: SkillPack } => r.ok).map((r) => r.pack);
+    return { packs, activeId: raw?.activeId ?? null };
+  } catch { return { packs: [] as SkillPack[], activeId: null as string | null }; }
+})();
+function persistSkillPacks(packs: SkillPack[], activeId: string | null): void {
+  try { localStorage.setItem(SKILLPACKS_KEY, JSON.stringify({ packs, activeId })); } catch { /* */ }
+}
 
 /** Creative memory — learned taste, persisted separately from the project. */
 const creativeMemory = (() => {
@@ -407,6 +432,10 @@ export const useEditor = create<EditorState>((set, get) => {
     applyOps: (ops, opLabel, mode) => {
       const check = validateOps(get().project, ops);
       if (!check.ok) throw new Error(check.issues[0]?.message ?? "invalid ops");
+      const lockViolations = lockedOpViolations(get().project, ops);
+      if (lockViolations.length) {
+        throw new Error(`blocked: ${lockViolations.length} op(s) touch locked content (${lockViolations[0]})`);
+      }
       if (mode === "assist") {
         return { applied: ops.length, proposalId: get().proposeOps(ops, `Agent plan: ${label.slice(0, 60)}`, opLabel) };
       }
@@ -1450,6 +1479,14 @@ export const useEditor = create<EditorState>((set, get) => {
         });
         return;
       }
+      const lockViolations = lockedOpViolations(s.project, p.ops);
+      if (lockViolations.length) {
+        set({
+          proposals: s.proposals.filter((x) => x.id !== id),
+          sessionEvents: [...s.sessionEvents, { type: "proposal.rejected", id, label: p.label, reason: `locked: ${lockViolations[0]}`, at: Date.now() }],
+        });
+        return;
+      }
       s.dispatch(p.ops, `proposal:${p.label}`);
       set({
         proposals: s.proposals.filter((x) => x.id !== id),
@@ -1591,7 +1628,11 @@ export const useEditor = create<EditorState>((set, get) => {
         onEvent: (run) => set({ agentRun: { ...run, history: [...run.history], toolCalls: [...run.toolCalls] } }),
       });
       try {
-        const run = await agentOrch.startMotion(brief, mode, { memory: creativeMemory.profile() });
+        const activePack = get().skillPacks.find((p) => p.id === get().activeSkillPackId);
+        const run = await agentOrch.startMotion(brief, mode, {
+          memory: creativeMemory.profile(),
+          ...(activePack ? { skillPack: activePack } : {}),
+        });
         // accepted output = taste signal — recorded, persisted, retrievable
         if (run.status === "completed" && run.blueprint) {
           creativeMemory.record({ type: "accept", at: Date.now(), brief, blueprint: run.blueprint });
@@ -1609,6 +1650,26 @@ export const useEditor = create<EditorState>((set, get) => {
       creativeMemory.reset();
       persistMemory();
       set({ memoryProfile: creativeMemory.profile() });
+    },
+
+    skillPacks: savedSkillPacks.packs,
+    activeSkillPackId: savedSkillPacks.activeId,
+    importSkillPack: (json) => {
+      const r = parseSkillPack(json);
+      if (!r.ok) return r.errors[0] ?? "invalid skill pack";
+      const packs = [...get().skillPacks.filter((p) => p.id !== r.pack.id), r.pack];
+      set({ skillPacks: packs, activeSkillPackId: r.pack.id });
+      persistSkillPacks(packs, r.pack.id);
+      return null;
+    },
+    setActiveSkillPack: (id) => {
+      if (id !== null && !get().skillPacks.some((p) => p.id === id)) return;
+      set({ activeSkillPackId: id });
+      persistSkillPacks(get().skillPacks, id);
+    },
+    exportSkillPack: (id) => {
+      const pack = get().skillPacks.find((p) => p.id === id);
+      return pack ? serializeSkillPack(pack) : null;
     },
 
     pauseAgent: () => agentOrch?.pause(),

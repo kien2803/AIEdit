@@ -393,3 +393,131 @@ describe("redo stability", () => {
     expect(d.project.tracks[0]!.clips[1]!.id).toBe(rightId); // stable, not regenerated
   });
 });
+
+describe("locked op guard", () => {
+  // tL is locked (clip cL + scene clip for scL); tU is free (clip cU + scene
+  // clip for scU, which contains locked element eL and free element eU).
+  async function lockFixture() {
+    const {
+      applyOps, createProject, createTrack, makeScene, makeSceneClip,
+      makeShapeElement, makeVideoClip,
+    } = await import("../src/index.js");
+    const p = createProject();
+    p.assets["asset1"] = {
+      id: "asset1", name: "a.mp4", kind: "video", sourceUrl: "blob:x",
+      durationTicks: sec(10), width: 1920, height: 1080, hasAudio: true,
+    };
+    const scL = makeScene({ id: "scL", duration: sec(4) });
+    scL.elements.push(makeShapeElement({ id: "shL" }));
+    const scU = makeScene({ id: "scU", duration: sec(4) });
+    scU.elements.push(
+      { ...makeShapeElement({ id: "eL" }), locked: true },
+      makeShapeElement({ id: "eU" }),
+    );
+    const cur = applyOps(p, [
+      { type: "track.add", track: { ...createTrack("video", "L", "tL"), locked: true } },
+      { type: "track.add", track: createTrack("video", "U", "tU") },
+      { type: "clip.add", trackId: "tL", clip: makeVideoClip({ id: "cL", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(4) }) },
+      { type: "clip.add", trackId: "tU", clip: makeVideoClip({ id: "cU", assetId: "asset1", start: 0, sourceIn: 0, sourceOut: sec(4) }) },
+      { type: "scene.upsert", scene: scL },
+      { type: "scene.upsert", scene: scU },
+      { type: "clip.add", trackId: "tL", clip: makeSceneClip({ id: "scLclip", sceneId: "scL", start: sec(6), duration: sec(4) }) },
+      { type: "clip.add", trackId: "tU", clip: makeSceneClip({ id: "scUclip", sceneId: "scU", start: sec(6), duration: sec(4) }) },
+    ]).next;
+    return cur;
+  }
+
+  it("flags every op family that touches locked content", async () => {
+    const { lockedOpViolations, makeShapeElement, makeVideoClip } = await import("../src/index.js");
+    const p = await lockFixture();
+    const bad: Op[] = [
+      { type: "clip.remove", clipId: "cL" },
+      { type: "clip.set", clipId: "cL", patch: { gain: 0.5 } },
+      { type: "clip.trim", clipId: "cL", edge: "out", delta: sec(1) },
+      { type: "clip.move", clipId: "cL", start: sec(2) },
+      { type: "clip.split", clipId: "cL", at: sec(1) },
+      { type: "key.set", clipId: "cL", field: "gain", at: 0, value: 1 },
+      { type: "clip.add", trackId: "tL", clip: makeVideoClip({ id: "new", assetId: "asset1", start: sec(20), sourceIn: 0, sourceOut: sec(2) }) },
+      { type: "clip.move", clipId: "cU", start: sec(20), trackId: "tL" },
+      { type: "clip.link", clipIds: ["cU", "cL"], linkId: "x" },
+      { type: "track.remove", trackId: "tL" },
+      { type: "track.set", trackId: "tL", patch: { locked: false } },
+      { type: "transition.add", trackId: "tL", transition: { id: "tr", aId: "cL", bId: "cL", duration: sec(1), timing: "linear", presentation: "crossfade" } },
+      { type: "scene.upsert", scene: p.scenes["scL"]! },
+      { type: "scene.remove", sceneId: "scL" },
+      { type: "element.add", sceneId: "scL", element: makeShapeElement({ id: "x" }) },
+      { type: "element.set", sceneId: "scL", elementId: "shL", patch: { fill: "#000" } },
+      { type: "element.set", sceneId: "scU", elementId: "eL", patch: { fill: "#000" } },
+      { type: "element.remove", sceneId: "scU", elementId: "eL" },
+    ];
+    for (const op of bad) {
+      expect(lockedOpViolations(p, [op]), op.type).toHaveLength(1);
+    }
+  });
+
+  it("passes ops that leave locked content alone", async () => {
+    const { lockedOpViolations, makeShapeElement } = await import("../src/index.js");
+    const p = await lockFixture();
+    const ok: Op[] = [
+      { type: "clip.set", clipId: "cU", patch: { gain: 0.5 } },
+      { type: "clip.move", clipId: "cU", start: sec(10) },
+      { type: "clip.split", clipId: "cU", at: sec(1) },
+      { type: "clip.remove", clipId: "scUclip" },
+      { type: "track.set", trackId: "tU", patch: { name: "renamed" } },
+      { type: "element.set", sceneId: "scU", elementId: "eU", patch: { fill: "#fff" } },
+      { type: "element.set", sceneId: "scU", elementId: "eU", patch: { locked: true } },
+      { type: "element.add", sceneId: "scU", element: makeShapeElement({ id: "new" }) },
+      { type: "project.set", patch: { width: 1280 } },
+      { type: "marker.add", marker: { id: "m1", at: 0, label: "x", color: "#fff" } },
+    ];
+    expect(lockedOpViolations(p, ok)).toEqual([]);
+  });
+});
+
+describe("shape gradient fill", () => {
+  it("element.set applies/clears gradient and undo restores flat fill", async () => {
+    const { makeScene, makeShapeElement, serializeProject, deserializeProject, findElementIn } = await import("../src/index.js");
+    const p = createProject();
+    const scene = makeScene({ id: "sc1", duration: sec(2) });
+    scene.elements.push(makeShapeElement({ id: "sh1", fill: "#111111" }));
+    const d = new Dispatcher(applyOps(p, [{ type: "scene.upsert", scene }]).next);
+
+    const grad = { angle: Math.PI / 4, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] };
+    d.dispatch([{ type: "element.set", sceneId: "sc1", elementId: "sh1", patch: { gradient: grad } }], "grad");
+    let el = findElementIn(d.project.scenes["sc1"]!.elements, "sh1")!;
+    expect(el.kind === "shape" && el.gradient).toEqual(grad);
+
+    // serialization roundtrip keeps the gradient (and element lock)
+    d.dispatch([{ type: "element.set", sceneId: "sc1", elementId: "sh1", patch: { locked: true } }], "lock");
+    const back = deserializeProject(serializeProject(d.project));
+    el = findElementIn(back.scenes["sc1"]!.elements, "sh1")!;
+    expect(el.locked).toBe(true);
+    expect(el.kind === "shape" && el.gradient).toEqual(grad);
+
+    // undo chain: unlock → ungradient → original flat fill
+    d.undo(); d.undo();
+    el = findElementIn(d.project.scenes["sc1"]!.elements, "sh1")!;
+    expect(el.kind === "shape" && el.gradient).toBeUndefined();
+  });
+});
+
+describe("perf smoke (large projects)", () => {
+  it("200 clip ops apply + serialize stays well within budget", async () => {
+    const { makeVideoClip, serializeProject, deserializeProject } = await import("../src/index.js");
+    const { p, trackId } = fixtureProject();
+    const ops: Op[] = [];
+    for (let i = 0; i < 200; i++) {
+      ops.push({
+        type: "clip.add", trackId,
+        clip: makeVideoClip({ id: `c${i}`, assetId: "asset1", start: sec(i * 6), sourceIn: 0, sourceOut: sec(5) }),
+      });
+    }
+    const t0 = performance.now();
+    const cur = applyOps(p, ops).next;
+    expect(cur.tracks[0]!.clips).toHaveLength(200);
+    const json = serializeProject(cur);
+    const back = deserializeProject(json);
+    expect(back.tracks[0]!.clips).toHaveLength(200);
+    expect(performance.now() - t0).toBeLessThan(10_000);
+  });
+});

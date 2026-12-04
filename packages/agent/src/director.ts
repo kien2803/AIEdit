@@ -1,9 +1,9 @@
 import { ticks, type TimeTicks } from "@aiedit/core";
 import {
   searchKnowledge, MOTION_SKILLS, validateBlueprint,
-  resolveSkills, skillContext,
+  resolveSkills, skillContext, applySkillPack,
   type KnowledgeHit, type MotionDesignBlueprint, type BlueprintScene, type SceneRole,
-  type PreferenceProfile, type SkillDoc,
+  type PreferenceProfile, type SkillDoc, type SkillPack,
 } from "@aiedit/motion";
 import type { AgentContext } from "./types.js";
 import type { ModelClient } from "./planner.js";
@@ -29,6 +29,22 @@ export interface DirectorDeps {
   };
   /** pre-resolved doctrine docs; when absent each director resolves via SkillResolver. */
   doctrine?: SkillDoc[];
+  /** selected portable SkillPack — palette/type/transition overrides +
+   *  skill whitelist + param defaults applied deterministically to the
+   *  blueprint; principles are injected into the Director's context. */
+  skillPack?: SkillPack;
+}
+
+/**
+ * The single enforcement point: every blueprint — heuristic or LLM — is
+ * passed through the selected pack so its constraints reach the compiled
+ * ops even when the planner ignores them. Returns bp + applied notes.
+ */
+export function enforceSkillPack(
+  bp: MotionDesignBlueprint, pack: SkillPack | undefined,
+): { bp: MotionDesignBlueprint; notes: string[] } {
+  if (!pack) return { bp, notes: [] };
+  return applySkillPack(bp, pack);
 }
 
 export interface MotionDirector {
@@ -149,7 +165,7 @@ export class HeuristicDirector implements MotionDirector {
     }
 
     const topKnowledge = hits.slice(0, 3).map((h) => h.entry.concept);
-    const bp: MotionDesignBlueprint = {
+    const raw: MotionDesignBlueprint = {
       brief,
       concept: `${p.mood.join(" ") || "clean"} ${p.structure.join("→")} piece led by "${p.headline}"`,
       style: p.wantsSmooth ? "premium kinetic type on dark" : "dynamic kinetic type",
@@ -161,7 +177,11 @@ export class HeuristicDirector implements MotionDirector {
       sound: { notes: p.wantsSmooth ? "soft riser into each reveal" : "accented hits on landings" },
       rationale: `doctrine: ${doctrine.map((d) => d.id).join("+") || "none"} · knowledge: ${topKnowledge.join(" · ") || "baseline"} — structure ${p.structure.join("→")}, ${scenes.length} scenes`,
     };
-    return bp;
+    const applied = enforceSkillPack(raw, deps.skillPack);
+    applied.bp.rationale += applied.notes.length
+      ? ` · skill-pack "${deps.skillPack!.name}": ${applied.notes.slice(0, 6).join("; ")}`
+      : "";
+    return applied.bp;
   }
 }
 
@@ -186,9 +206,20 @@ export class LLMDirector implements MotionDirector {
       timing: s.timingConstraints, example: s.example,
     }));
     const knowledge = hits.map((h) => ({ concept: h.entry.concept, when: h.entry.when, whenNot: h.entry.whenNot, params: h.entry.params }));
+    const pack = deps.skillPack;
+    const allowedCatalog = pack?.skills?.length
+      ? catalog.filter((s) => pack.skills!.includes(s.id))
+      : catalog;
+    const packCtx = pack
+      ? `\n\nActive SkillPack "${pack.name}":\n${JSON.stringify({
+          palette: pack.palette, typography: pack.typography,
+          transitions: pack.transitions, pacing: pack.pacing,
+          paramDefaults: pack.paramDefaults,
+        })}\nCreative principles:\n${(pack.principles ?? []).map((pr) => `- ${pr}`).join("\n")}\nUse ONLY the filtered skill catalog; the pack's tokens are enforced after your reply regardless — align your choices with it.`
+      : "";
     const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
       { role: "system", content: "You are a motion design director. Output only the JSON blueprint described." },
-      { role: "user", content: `Brief: ${brief}\n\nSkill catalog:\n${JSON.stringify(catalog)}\n\nRelevant knowledge:\n${JSON.stringify(knowledge)}\n\nMotion doctrine to apply:\n${skillContext(doctrine)}\n\n${deps.memory ? `User taste profile (biases, brief wins on conflict): ${JSON.stringify(deps.memory)}\n\n` : ""}${deps.hints ? `Pinned reference hints: ${JSON.stringify(deps.hints)}\n\n` : ""}${BLUEPRINT_SCHEMA}` },
+      { role: "user", content: `Brief: ${brief}\n\nSkill catalog:\n${JSON.stringify(allowedCatalog)}\n\nRelevant knowledge:\n${JSON.stringify(knowledge)}\n\nMotion doctrine to apply:\n${skillContext(doctrine)}\n\n${deps.memory ? `User taste profile (biases, brief wins on conflict): ${JSON.stringify(deps.memory)}\n\n` : ""}${deps.hints ? `Pinned reference hints: ${JSON.stringify(deps.hints)}\n\n` : ""}${packCtx}${BLUEPRINT_SCHEMA}` },
     ];
 
     let lastErr = "";
@@ -197,9 +228,13 @@ export class LLMDirector implements MotionDirector {
       const jsonText = raw.match(/\{[\s\S]*\}/)?.[0] ?? raw;
       let parsed: Record<string, unknown>;
       try { parsed = JSON.parse(jsonText); } catch { lastErr = "not JSON"; messages.push({ role: "user", content: "Reply was not valid JSON — output the schema only." }); continue; }
-      const bp = coerceBlueprint(parsed, brief);
-      const err = validateBlueprint(bp);
-      if (!err) return bp;
+      const coerced = coerceBlueprint(parsed, brief);
+      const applied = enforceSkillPack(coerced, pack);
+      applied.bp.rationale += applied.notes.length
+        ? ` · skill-pack "${pack!.name}": ${applied.notes.slice(0, 6).join("; ")}`
+        : "";
+      const err = validateBlueprint(applied.bp);
+      if (!err) return applied.bp;
       lastErr = err;
       messages.push({ role: "user", content: `Invalid blueprint: ${lastErr}. Fix it.` });
     }

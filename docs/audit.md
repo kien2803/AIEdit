@@ -140,3 +140,107 @@ Callers never see this (needsFrameRender gates it), message is just wrong.
 
 Verification: `pnpm -r typecheck` 10/10, `pnpm -r test` 257 pass
 (core 77, agent 59, motion 39 — +7 new regression tests), web build clean.
+
+## Phase 2 — shared editing contract: lock enforcement (applied)
+
+The audit (D3) enforced `track.locked` for manual placement edits, but AI-issued
+op batches could still mutate locked content — `ctx.applyOps` only ran
+`validateOps`. Phase 2 closes that conflict-handling gap:
+
+- `lockedOpViolations(project, ops)` in `core/placement.ts` — pure guard that
+  lists every op touching locked content: clip/key/effect ops on clips of a
+  locked track, `clip.add`/`clip.move` into one, `track.*`/`transition.*` on
+  one, and `scene.*`/`element.*` ops on a scene referenced from a locked
+  track (a shared-scene edit would silently change what the locked clip
+  renders). Ops stay semantics-only; the guard runs at tool/agent entry.
+- Element-level lock: `ElementBase.locked?: boolean` + `ElementPatch.locked`
+  (apply/inverse, persists via JSON serialization — optional field, no
+  migration needed) + Inspector "Locked" checkbox. Lets the user protect a
+  single title/shape inside a scene, matching the brief's "user moves and
+  locks a title" scenario.
+- Wired at the agent choke point: `makeAgentCtx.applyOps` throws
+  `blocked: N op(s) touch locked content (...)` — covers orchestrator
+  revisions, SDK `set_property`/`commit_changes`, catalog insertion,
+  preset runs. `acceptProposal` re-checks locks at apply time (content may
+  have been locked after the proposal was created) and rejects with a
+  `locked:` reason in the session log. AI cannot self-unlock — `track.set
+  {locked:false}` on a locked track and `element.set {locked:false}` on a
+  locked element are themselves flagged.
+
+Regression tests: `core.test.ts` "locked op guard" — 18 violating ops across
+all op families each flagged once; 10 clean ops pass empty.
+
+Verification: `pnpm -r typecheck` 10/10, `pnpm -r test` 259 pass
+(core 79), web build clean.
+
+## Phases 3-7 — increments applied
+
+**Phase 3 — creative vertical slice (gate test).** `motion/test/skillpack.test.ts`
+"vertical slice gate" compiles a multi-skill blueprint (kinetic-type,
+title-card, lower-third, logo-reveal) through the real `blueprintToOps` →
+`Dispatcher` path and asserts: scenes/clips/elements all exist, edge
+transitions land on scene clips, a human edit by stable element id applies
+and undoes cleanly, `lintProject` reports zero errors, and a serialize →
+deserialize → re-lint roundtrip stays clean. The OmniCast demo
+(`assets/scripts/gen-omnicast.mts` → `apps/web/public/gen/omnicast.aiedit.json`)
+already exercises the same slice end-to-end in the UI (7 scenes, footage
+elements, A/B transitions, looping music + SFX).
+
+**Phase 4 — creative engine increment: gradient shape fills.**
+`ShapeElement.gradient?: LinearGradient` (+ `ElementPatch.gradient` with
+apply/inverse; persists via JSON). `sceneRenderer` builds an element-space
+Canvas2D linear gradient covering the shape's diagonal at any angle.
+`title-card` skill gained a `bgGradient` param so the Director can emit it.
+
+**Phase 5 — manual editing increment.** ElementInspector: Name, Enabled,
+Start/End (seconds, clamped ≥1 frame), Duplicate (clone + new id + 24px
+offset). SceneOverlay: shows a lock badge and refuses to drag
+`el.locked` elements.
+
+**Phase 6 — Skill Pack format.** `packages/motion/src/skillpack/pack.ts` —
+`validateSkillPack` / `parseSkillPack` / `serializeSkillPack` /
+`applySkillPack` / `EXAMPLE_SKILL_PACK` (`format: "aiedit.skillpack",
+version: 1`). A pack carries palette, typography, transitions, pacing bounds,
+`paramDefaults` per skill, a skill whitelist, and free-text principles.
+`applySkillPack` is deterministic: scene params always win over defaults;
+a scene on a non-whitelisted skill is remapped to the first allowed skill
+whose required params can be satisfied (scene params + pack defaults) —
+otherwise dropped (an invalid scene never reaches the compiler). Both
+directors enforce it at a single point (`enforceSkillPack` in
+`agent/director.ts`): HeuristicDirector applies palette/transition/pacing/
+whitelist; LLMDirector additionally receives the filtered skill catalog +
+principles in its prompt, then the same deterministic enforcement on the
+coerced blueprint. Store keeps `skillPacks`/`activeSkillPackId`; AgentPanel
+exposes a pack selector; `startMotion` forwards it via `deps.skillPack`.
+
+**Phase 7 — reliability tests (first tranche).** Compiler determinism:
+`blueprintToOps` with a seeded `idGen` produces byte-identical op batches
+across runs. Perf smoke: 200-clip apply+serialize under 10 s
+(`core.test.ts`). Existing export-parity e2e (ffmpeg) continues to pass.
+
+### New defects found by the new tests — fixed
+
+- **D10 (critical, creative):** `makeSceneTextElement` silently dropped the
+  `animators` array — every kinetic-type/title-card/lower-third/data-bars
+  skill emitted text that rendered **static**. `makeShapeElement` also
+  dropped `gradient`, `locked`, `mask`, `blend` and `effects`. Fixed in
+  `core/ops.ts` — all optional element fields now pass through the
+  factories. (This is exactly the "make sure animations actually play"
+  acceptance item; without it the whole motion skills library was
+  decorative.)
+- **D11 (determinism):** the compile path was non-deterministic — builtin
+  skills and `compile.ts` factories called the global `newId` instead of
+  the injected `ctx.idGen`, so two runs with the same seed produced
+  different element ids. Fixed: all ~26 factory call sites in
+  `builtin.ts` plus `makeScene`/`makeSceneClip` in `compile.ts` now take
+  `id: ctx.idGen("el")` / `idGen(...)`.
+
+### Bugs fixed inside the new code
+
+- `applySkillPack` `maxS` default was a bound variable instead of
+  `Infinity`, so a pack with only `minSceneSec` clamped every scene to
+  that minimum. Remap now consults `resolveSkillParams` so scenes are
+  dropped rather than emitted with unsatisfiable params.
+
+Verification: `pnpm -r typecheck` 10/10, `pnpm -r test` 276 pass
+(core 81, agent 62, motion 51), web build clean.

@@ -381,6 +381,8 @@ interface ElementBase {
   end: TimeTicks;
   transform: Keyframed<Transform>;
   enabled: boolean;
+  /** Locked elements reject edits — the manual user's "don't touch this" flag. */
+  locked?: boolean;
   /** Alpha mask in scene-space fractions (0..1 of the scene frame). */
   mask?: Mask;
   /** Canvas2D composite mode for this element (M7). */
@@ -389,10 +391,19 @@ interface ElementBase {
   effects?: EffectInstance[];
 }
 
+/** Linear gradient across an element's own bounds — `angle` in radians
+ *  (0 = left→right); stop `at` is normalized 0..1. */
+export interface LinearGradient {
+  angle: number;
+  stops: { at: number; color: string }[];
+}
+
 export interface ShapeElement extends ElementBase {
   kind: "shape";
   shape: "rect" | "ellipse";
   fill: string;
+  /** When set, fills the shape instead of `fill` (flat color). */
+  gradient?: LinearGradient;
   w: number;
   h: number;
   cornerRadius?: number;

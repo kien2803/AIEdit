@@ -1,5 +1,5 @@
 import {
-  makeShapeElement, makeSceneTextElement, newId, sec,
+  makeShapeElement, makeSceneTextElement, sec,
   type EaseSpec, type SceneElement, type TimeTicks,
 } from "@aiedit/core";
 import type { MotionSkill, SkillContext, SceneRecipe } from "./types.js";
@@ -60,7 +60,7 @@ export const kineticType: MotionSkill = {
   example: '"MOTION" rising per-character with a slight rotation settle',
   build(params, ctx): SceneRecipe {
     const dur = sec(Math.min(30, Math.max(1, Number(params["durationSec"]) || 4)));
-    const el = makeSceneTextElement({
+    const el = makeSceneTextElement({ id: ctx.idGen("el"),
       name: "Kinetic",
       content: String(params["text"]),
       start: 0, end: dur,
@@ -110,7 +110,7 @@ export const logoReveal: MotionSkill = {
     const size = Number(params["markSize"]) || 200;
     const ACCENT = ctx.palette.accent;
     const elements: SceneElement[] = [
-      makeShapeElement({
+      makeShapeElement({ id: ctx.idGen("el"),
         name: "Mark", shape: params["markShape"] === "ellipse" ? "ellipse" : "rect",
         fill: ACCENT, w: size, h: size, cornerRadius: size * 0.22, end: dur,
         transform: keysTransform([
@@ -118,7 +118,7 @@ export const logoReveal: MotionSkill = {
           { at: sec(0.9), x: 0, y: -size * 0.4, scale: 1, rotation: 0, opacity: 1, ease: LINEAR },
         ]),
       }),
-      makeSceneTextElement({
+      makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Wordmark", content: String(params["wordmark"]),
         start: sec(0.4), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(ctx.height / 10), color: "#ffffff", align: "center" },
@@ -126,7 +126,7 @@ export const logoReveal: MotionSkill = {
         animators: [{ selector: "chars", range: [0, 0.4], animate: { y: 70, opacity: 0 } }],
       }),
       // underline: wipes left→right via scaleX 0→1 (scale is center-origin, so x compensates)
-      makeShapeElement({
+      makeShapeElement({ id: ctx.idGen("el"),
         name: "Underline", shape: "rect", fill: ACCENT,
         w: size * 2.8, h: Math.max(8, size * 0.06), cornerRadius: 4,
         start: sec(1.2), end: dur,
@@ -138,7 +138,7 @@ export const logoReveal: MotionSkill = {
     ];
     if (params["particles"] !== false) {
       elements.push({
-        kind: "emitter", id: newId("el"), name: "Burst",
+        kind: "emitter", id: ctx.idGen("el"), name: "Burst",
         start: sec(0.9), end: dur,
         transform: staticTransform(0, -size * 0.4),
         enabled: true,
@@ -165,6 +165,7 @@ export const titleCard: MotionSkill = {
     kicker: { type: "string", default: "" },
     subline: { type: "string", default: "" },
     orbs: { type: "boolean", default: true },
+    bgGradient: { type: "boolean", default: false, description: "diagonal gradient backdrop (base → black) instead of flat wash" },
   },
   timingConstraints: { minTicks: sec(2.5), maxTicks: sec(12) },
   effectsUsed: [],
@@ -176,15 +177,20 @@ export const titleCard: MotionSkill = {
     const dur = sec(4.5);
     const { width: W, height: H } = ctx;
     const ACCENT = ctx.palette.accent;
-    const elements: SceneElement[] = [
-      makeShapeElement({ name: "Backdrop", shape: "rect", fill: ctx.palette.base, w: W, h: H, end: dur }),
-    ];
+    const backdrop = makeShapeElement({ id: ctx.idGen("el"), name: "Backdrop", shape: "rect", fill: ctx.palette.base, w: W, h: H, end: dur });
+    if (params["bgGradient"] === true) {
+      backdrop.gradient = {
+        angle: -Math.PI / 3,
+        stops: [{ at: 0, color: ctx.palette.base }, { at: 1, color: "#000000" }],
+      };
+    }
+    const elements: SceneElement[] = [backdrop];
     if (params["orbs"] !== false) {
       for (const [i, cfg] of ([
         { x: W * 0.38, y: -H * 0.3, s: 340, o: 0.22, t0: sec(0.15) },
         { x: -W * 0.42, y: H * 0.32, s: 220, o: 0.15, t0: sec(0.3) },
       ] as const).entries()) {
-        elements.push(makeShapeElement({
+        elements.push(makeShapeElement({ id: ctx.idGen("el"),
           name: `Orb ${i + 1}`, shape: "ellipse", fill: ACCENT, w: cfg.s, h: cfg.s,
           start: cfg.t0, end: dur,
           transform: keysTransform([
@@ -196,7 +202,7 @@ export const titleCard: MotionSkill = {
     }
     const kicker = String(params["kicker"] ?? "");
     if (kicker) {
-      elements.push(makeSceneTextElement({
+      elements.push(makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Kicker", content: kicker,
         start: sec(0.3), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 22), color: ACCENT, align: "center" },
@@ -205,14 +211,14 @@ export const titleCard: MotionSkill = {
       }));
     }
     elements.push(
-      makeSceneTextElement({
+      makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Headline", content: String(params["headline"]),
         start: sec(0.55), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 8), color: "#ffffff", align: "center" },
         transform: staticTransform(0, -H * 0.03),
         animators: [{ selector: "chars", range: [0, 0.3], animate: { y: 90, rotation: 0.15, opacity: 0 } }],
       }),
-      makeShapeElement({
+      makeShapeElement({ id: ctx.idGen("el"),
         name: "Underline", shape: "rect", fill: ACCENT, w: W * 0.32, h: Math.max(8, H * 0.012), cornerRadius: 4,
         start: sec(1.8), end: dur,
         transform: keysTransform([
@@ -223,7 +229,7 @@ export const titleCard: MotionSkill = {
     );
     const subline = String(params["subline"] ?? "");
     if (subline) {
-      elements.push(makeSceneTextElement({
+      elements.push(makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Subline", content: subline,
         start: sec(2.2), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 19), color: ctx.palette.muted, align: "center" },
@@ -268,7 +274,7 @@ export const particleBurst: MotionSkill = {
     const dir = params["direction"] === "up" ? -Math.PI / 2 : params["direction"] === "down" ? Math.PI / 2 : -Math.PI / 2;
     const spread = params["direction"] === "radial" ? Math.PI * 2 : Math.PI / 3;
     const el: SceneElement = {
-      kind: "emitter", id: newId("el"), name: "Burst",
+      kind: "emitter", id: ctx.idGen("el"), name: "Burst",
       start: 0, end: dur,
       transform: staticTransform(Number(params["x"]) || 0, Number(params["y"]) || 0),
       enabled: true,
@@ -314,7 +320,7 @@ export const lowerThird: MotionSkill = {
     const plateX = sgn * -W * 0.28;
     const barX = sgn * -W * 0.44;
     const elements: SceneElement[] = [
-      makeShapeElement({
+      makeShapeElement({ id: ctx.idGen("el"),
         name: "Bar", shape: "rect", fill: ACCENT, w: Math.max(10, H * 0.018), h: H * 0.16, cornerRadius: 4,
         start: 0, end: dur,
         transform: keysTransform([
@@ -322,7 +328,7 @@ export const lowerThird: MotionSkill = {
           { at: sec(0.35), x: barX, y: H * 0.32, scaleY: 1, opacity: 1, ease: LINEAR },
         ]),
       }),
-      makeSceneTextElement({
+      makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Name", content: String(params["name"]),
         start: sec(0.15), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 14), color: "#ffffff", align: left ? "left" : "right" },
@@ -334,7 +340,7 @@ export const lowerThird: MotionSkill = {
     ];
     const role = String(params["role"] ?? "");
     if (role) {
-      elements.push(makeSceneTextElement({
+      elements.push(makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Role", content: role,
         start: sec(0.5), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 24), color: ctx.palette.muted, align: left ? "left" : "right" },
@@ -376,7 +382,7 @@ export const parallax: MotionSkill = {
     const sgn = params["direction"] === "right" ? 1 : -1;
     const drift = Math.min(600, Math.max(20, Number(params["drift"]) || 160));
     const elements: SceneElement[] = [
-      makeShapeElement({ name: "Backdrop", shape: "rect", fill: ctx.palette.base, w: W, h: H, end: dur }),
+      makeShapeElement({ id: ctx.idGen("el"), name: "Backdrop", shape: "rect", fill: ctx.palette.base, w: W, h: H, end: dur }),
     ];
     for (let i = 0; i < n; i++) {
       const depth = (i + 1) / n;                      // 0..1 far→near
@@ -384,7 +390,7 @@ export const parallax: MotionSkill = {
       const size = H * (0.28 - depth * 0.16);         // nearer = smaller marks read sharper
       const x = -W * 0.35 + (i * W * 0.7) / Math.max(1, n - 1);
       const y = (i % 2 === 0 ? -1 : 1) * H * 0.22;
-      elements.push(makeShapeElement({
+      elements.push(makeShapeElement({ id: ctx.idGen("el"),
         name: `Layer ${i + 1}`, shape: "ellipse", fill: ctx.palette.accent,
         w: size, h: size, start: 0, end: dur,
         transform: keysTransform([
@@ -395,7 +401,7 @@ export const parallax: MotionSkill = {
     }
     const caption = String(params["caption"] ?? "");
     if (caption) {
-      elements.push(makeSceneTextElement({
+      elements.push(makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Caption", content: caption, start: sec(0.3), end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 9), color: "#ffffff", align: "center" },
         transform: staticTransform(0, 0),
@@ -436,22 +442,22 @@ export const cameraDrift: MotionSkill = {
     const panX = Math.min(300, Math.max(-300, Number(params["panX"]) || 60));
     const caption = String(params["caption"] ?? "");
     const inner: SceneElement[] = [
-      makeShapeElement({ name: "Drift field", shape: "rect", fill: ctx.palette.base, w: W * 1.4, h: H * 1.4, start: 0, end: dur }),
-      makeShapeElement({
+      makeShapeElement({ id: ctx.idGen("el"), name: "Drift field", shape: "rect", fill: ctx.palette.base, w: W * 1.4, h: H * 1.4, start: 0, end: dur }),
+      makeShapeElement({ id: ctx.idGen("el"),
         name: "Drift orb", shape: "ellipse", fill: ctx.palette.accent,
         w: H * 0.5, h: H * 0.5, start: 0, end: dur,
         transform: staticTransform(W * 0.22, -H * 0.1, 0.3),
       }),
     ];
     if (caption) {
-      inner.push(makeSceneTextElement({
+      inner.push(makeSceneTextElement({ id: ctx.idGen("el"),
         name: "Drift caption", content: caption, start: 0, end: dur,
         style: { fontFamily: "sans-serif", fontSize: Math.round(H / 8), color: "#ffffff", align: "center" },
         transform: staticTransform(0, H * 0.1),
       }));
     }
     const group: SceneElement = {
-      kind: "group", id: newId("el"), name: "Camera",
+      kind: "group", id: ctx.idGen("el"), name: "Camera",
       start: 0, end: dur, enabled: true,
       transform: keysTransform([
         { at: 0, x: 0, y: 0, scale: s0, rotation: 0, opacity: 1, ease: EASE_IN_OUT },
@@ -492,9 +498,9 @@ export const dataBars: MotionSkill = {
     const stagger = sec(Math.min(1, Math.max(0, Number(params["staggerSec"]) || 0.18)));
     const maxV = Math.max(...values, 1);
     const elements: SceneElement[] = [
-      makeShapeElement({ name: "Backdrop", shape: "rect", fill: ctx.palette.base, w: W, h: H, end: dur }),
+      makeShapeElement({ id: ctx.idGen("el"), name: "Backdrop", shape: "rect", fill: ctx.palette.base, w: W, h: H, end: dur }),
       // baseline rule
-      makeShapeElement({
+      makeShapeElement({ id: ctx.idGen("el"),
         name: "Baseline", shape: "rect", fill: ctx.palette.muted,
         w: W * 0.7, h: Math.max(3, H * 0.006), cornerRadius: 2,
         start: 0, end: dur,
@@ -511,7 +517,7 @@ export const dataBars: MotionSkill = {
       const t0 = sec(0.3) + i * stagger;
       // scaleY grows from the baseline: transform origin is center, so the
       // bar's y tracks the growing half-height.
-      elements.push(makeShapeElement({
+      elements.push(makeShapeElement({ id: ctx.idGen("el"),
         name: `Bar ${labels[i] ?? i + 1}`, shape: "rect", fill: ctx.palette.accent,
         w: barW, h, cornerRadius: 6, start: t0, end: dur,
         transform: keysTransform([
@@ -520,7 +526,7 @@ export const dataBars: MotionSkill = {
         ]),
       }));
       if (labels[i]) {
-        elements.push(makeSceneTextElement({
+        elements.push(makeSceneTextElement({ id: ctx.idGen("el"),
           name: `Label ${i + 1}`, content: labels[i]!,
           start: t0 + sec(0.2), end: dur,
           style: { fontFamily: "sans-serif", fontSize: Math.round(H / 26), color: ctx.palette.muted, align: "center" },

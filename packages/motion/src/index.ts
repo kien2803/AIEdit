@@ -17,3 +17,4 @@ export * from "./eval/types.js";
 export * from "./eval/dataset.js";
 export * from "./eval/bench.js";
 export * from "./skills-docs/resolver.js";
+export * from "./skillpack/pack.js";

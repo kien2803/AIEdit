@@ -46,7 +46,7 @@ export function blueprintToOps(
     }
     const r = runSkill(sc.skillId, sc.params, skillCtx);
     if (!r.ok) { warnings.push(`scene ${i} (${sc.skillId}): ${r.error} — skipped`); continue; }
-    const scene = makeScene({ name: `${bp.style} · ${sc.role}`, duration: r.recipe.durationTicks });
+    const scene = makeScene({ id: idGen("scene"), name: `${bp.style} · ${sc.role}`, duration: r.recipe.durationTicks });
     scene.elements = r.recipe.elements;
     const clip = makeSceneClip({ id: idGen("clip"), sceneId: scene.id, start: cursor, duration: r.recipe.durationTicks });
     if (bp.transitions.durationTicks > 0) {

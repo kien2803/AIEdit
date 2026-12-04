@@ -1,6 +1,8 @@
-import type { Clip, ClipId, Track } from "./model.js";
+import type { Clip, ClipId, Project, Track } from "./model.js";
+import type { Op } from "./ops.js";
 import type { TimeTicks } from "./time.js";
-import { clipEnd } from "./query.js";
+import { clipEnd, findClip } from "./query.js";
+import { findElementIn } from "./ops.js";
 
 export interface Interval {
   start: TimeTicks;
@@ -95,4 +97,74 @@ export function rippleDeleteOps(tracks: Track[], clipIds: ClipId[]): import("./o
     }
   }
   return ops;
+}
+
+/**
+ * Conflict guard for agent/tool-issued op batches: lists every op that would
+ * touch locked content — a locked track, a clip living on one, or a locked
+ * scene element / a scene referenced from a locked track. The ops system
+ * itself stays semantics-only; callers (agent applyOps, proposal acceptance)
+ * run this to honour the user's "don't touch this" flags. An empty result
+ * means the batch leaves locked content alone.
+ */
+export function lockedOpViolations(p: Project, ops: Op[]): string[] {
+  const violations: string[] = [];
+  const lockedTrack = (id: string | undefined) =>
+    id !== undefined && p.tracks.some((t) => t.id === id && t.locked);
+  const clipTrack = (clipId: string) => findClip(p, clipId)?.track;
+  // a scene is protected when any locked track plays it — editing it would
+  // silently change what the locked clip renders
+  const sceneLocked = (sceneId: string) =>
+    p.tracks.some((t) => t.locked && t.clips.some((c) => c.kind === "scene" && c.sceneId === sceneId));
+  const elementLocked = (sceneId: string, elementId: string) => {
+    const el = findElementIn(p.scenes[sceneId]?.elements ?? [], elementId);
+    return el?.locked === true;
+  };
+  const clipOp = (type: string, clipId: string) => {
+    const t = clipTrack(clipId);
+    if (t?.locked) violations.push(`${type}: clip ${clipId} is on locked track "${t.name}"`);
+  };
+
+  for (const op of ops) {
+    switch (op.type) {
+      case "clip.add":
+        if (lockedTrack(op.trackId)) violations.push(`clip.add: track "${op.trackId}" is locked`);
+        break;
+      case "clip.move":
+        clipOp("clip.move", op.clipId);
+        if (op.trackId && lockedTrack(op.trackId)) violations.push(`clip.move: target track "${op.trackId}" is locked`);
+        break;
+      case "clip.remove": case "clip.replace": case "clip.trim":
+      case "clip.split": case "clip.setSpeed": case "clip.set": case "clip.slip":
+      case "key.set": case "key.remove": case "key.toggle":
+      case "effect.add": case "effect.remove": case "effect.setParam": case "effect.setData":
+        clipOp(op.type, op.clipId);
+        break;
+      case "clip.link": case "clip.unlink":
+        for (const id of op.clipIds) clipOp(op.type, id);
+        break;
+      case "track.remove": case "track.set": case "track.reorder":
+        if (lockedTrack(op.trackId)) violations.push(`${op.type}: track "${op.trackId}" is locked`);
+        break;
+      case "transition.add": case "transition.remove": case "transition.set":
+        if (lockedTrack(op.trackId)) violations.push(`${op.type}: track "${op.trackId}" is locked`);
+        break;
+      case "scene.upsert":
+        if (sceneLocked(op.scene.id)) violations.push(`scene.upsert: scene ${op.scene.id} is referenced by a locked track`);
+        break;
+      case "scene.remove":
+        if (sceneLocked(op.sceneId)) violations.push(`scene.remove: scene ${op.sceneId} is referenced by a locked track`);
+        break;
+      case "element.add":
+        if (sceneLocked(op.sceneId)) violations.push(`element.add: scene ${op.sceneId} is referenced by a locked track`);
+        break;
+      case "element.remove": case "element.set":
+        if (sceneLocked(op.sceneId)) violations.push(`${op.type}: scene ${op.sceneId} is referenced by a locked track`);
+        else if (elementLocked(op.sceneId, op.elementId)) violations.push(`${op.type}: element "${op.elementId}" is locked`);
+        break;
+      default:
+        break;
+    }
+  }
+  return violations;
 }

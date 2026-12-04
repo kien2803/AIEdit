@@ -71,6 +71,7 @@ export function SceneOverlay(): React.ReactElement | null {
             onMouseDown={(e) => {
               e.stopPropagation();
               setSelEl(el.id);
+              if (el.locked) return; // locked = selectable, not movable
               setDrag({ elId: el.id, dx: 0, dy: 0, moved: false });
               const start = toProject(e.clientX, e.clientY);
               const tr0 = sample(el.transform, sceneT - el.start);
@@ -102,7 +103,7 @@ export function SceneOverlay(): React.ReactElement | null {
               window.addEventListener("mouseup", up);
             }}
           >
-            <span className="sv-label">{el.name}</span>
+            <span className="sv-label">{el.locked ? "🔒 " : ""}{el.name}</span>
           </div>
         );
       })}
